@@ -23,8 +23,10 @@ export const catalog = [
     "临时授权",
     [
       ["access", "查看授权与账号状态"],
-      ["on", "开启普通授权", "access"],
+      ["on", "创建普通账号", "access", true],
       ["on-admin", "授予 sudo 权限", "access", true],
+      ["customName", "自定义用户名", "access", true],
+      ["batchGrant", "批量创建账号", "access", true],
       ["extend", "延长授权", "access"],
       ["reset", "重置临时密码", "access", true],
       ["off", "回收授权", "access"],
@@ -85,6 +87,11 @@ function validate(input) {
     input.some((p) => !all.includes(p))
   )
     throw Error("请选择有效的权限");
+  if (
+    input.some((k) => k === "batchGrant" || k === "customName") &&
+    !input.some((k) => k === "on" || k === "on-admin")
+  )
+    throw Error("自定义用户名和批量创建需先选择一种账号创建权限");
   for (const item of permissions) {
     if (
       input.includes(item.key) &&
@@ -106,6 +113,18 @@ export function roleStore(db) {
   );
   for (const [id, [name, grants]] of defaults)
     seed.run(id, name, JSON.stringify(grants));
+  // Do not expand any delegated role when upgrading the old single-account model.
+  if (db.prepare("PRAGMA user_version").get().user_version < 4) {
+    const grants = JSON.parse(
+      db.prepare("SELECT grants FROM roles WHERE id='admin'").get().grants,
+    );
+    if (grants.some((key) => key === "on" || key === "on-admin")) {
+      db.prepare("UPDATE roles SET grants=? WHERE id='admin'").run(
+        JSON.stringify([...new Set([...grants, "customName", "batchGrant"])]),
+      );
+    }
+    db.exec("PRAGMA user_version=4");
+  }
   const read = db.prepare("SELECT * FROM roles WHERE id=?");
   const removeSessions = db.prepare(
     "DELETE FROM sessions WHERE json_extract(body,'$.user') IN (SELECT id FROM members WHERE role=?)",

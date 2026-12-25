@@ -42,7 +42,27 @@ host = dict(
             state="active",
         )
     ],
-    account=dict(exists=True, lease={}, groups="ai-readonly"),
+    account=dict(
+        items=[
+            dict(
+                id="a" * 32,
+                username="dev-one",
+                mode="on",
+                start=now,
+                until=now + 3600,
+                note="版本联调",
+            ),
+            dict(
+                id="b" * 32,
+                username="ai-003",
+                mode="on-admin",
+                start=now,
+                until=now + 5400,
+                note="系统维护",
+            ),
+        ],
+        next="ai-004",
+    ),
     sshUsers=["root", "ai-readonly"],
     health=dict(ssh="active", journal="运行中", storage="正常"),
     policy=dict(record=False, mb=1024, days=30, reserve=128),
@@ -66,6 +86,17 @@ host = dict(
 
 def route(r):
     name = r.request.url.split("?")[0].split("/")[-1]
+    if name == "on":
+        assert r.request.post_data_json["usernames"] == ["dev-team", ""]
+        r.fulfill(
+            json={
+                "credentials": [
+                    dict(username="dev-team", password="mock-one"),
+                    dict(username="ai-004", password="mock-two"),
+                ]
+            }
+        )
+        return
     if name == "role":
         assert r.request.post_data_json == {
             "id": "other",
@@ -172,7 +203,7 @@ with (
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.route("**/api/**", route)
         page.goto(f"http://127.0.0.1:{srv.server_port}/", wait_until="networkidle")
-        page.get_by_text("配置授权", exact=False).first.wait_for(timeout=6000)
+        page.get_by_text("管理授权", exact=False).first.wait_for(timeout=6000)
         page.locator("canvas").first.wait_for(timeout=6000)
         page.wait_for_timeout(450)
         page.screenshot(path=".play/ui-" + str(width) + ".png", full_page=True)
@@ -250,6 +281,23 @@ with (
                 page.get_by_text("权限已更新", exact=True).wait_for(timeout=4000)
             else:
                 page.locator("h1").filter(has_text=label).wait_for(timeout=3000)
+            if label == "临时授权":
+                page.get_by_text("dev-one", exact=True).first.wait_for(timeout=4000)
+                page.screenshot(path=f".play/list-{width}.png", full_page=True)
+                page.get_by_text("新建授权", exact=True).click(timeout=4000)
+                page.locator(
+                    ".el-dialog:visible .el-input-number__increase"
+                ).last.click(timeout=4000)
+                page.get_by_label("用户名 1", exact=True).fill("dev-team", timeout=4000)
+                page.wait_for_timeout(350)
+                page.screenshot(path=f".play/grants-{width}.png")
+                page.get_by_text("创建 2 个账号", exact=True).click(timeout=4000)
+                page.get_by_text("ssh dev-team@qzym.top", exact=True).wait_for(
+                    timeout=4000
+                )
+                page.get_by_text("mock-two", exact=True).wait_for(timeout=4000)
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(450)
             if label == "系统设置":
                 page.get_by_text("SSH 账号录制").first.wait_for(timeout=3000)
             if label == "角色权限":
@@ -258,6 +306,12 @@ with (
                 page.screenshot(path=f".play/roles-{width}.png", full_page=True)
                 page.get_by_role("button", name="新建角色").click()
                 page.get_by_label("角色名称").fill("夜间巡检")
+                batch = page.get_by_role("checkbox", name="批量创建账号")
+                assert batch.is_disabled()
+                page.get_by_role("checkbox", name="创建普通账号").check()
+                batch.check()
+                page.get_by_role("checkbox", name="查看授权与账号状态").uncheck()
+                assert batch.is_disabled() and not batch.is_checked()
                 page.get_by_role("checkbox", name="导出录像").check()
                 assert page.get_by_role(
                     "checkbox", name="实时旁观与录像回放"
@@ -346,6 +400,36 @@ with (
     restricted.goto(f"http://127.0.0.1:{srv.server_port}/", wait_until="networkidle")
     assert restricted.locator("nav button").all_text_contents() == ["操作日志"]
     assert restricted.locator("h1").inner_text() == "操作日志"
+    restricted.route(
+        "**/api/me",
+        lambda r: r.fulfill(
+            json=dict(
+                user="demo",
+                roleName="普通账号管理",
+                role="custom",
+                permissions=["access", "on", "reset", "off"],
+            )
+        ),
+    )
+    restricted.reload(wait_until="networkidle")
+    restricted.get_by_text("dev-one", exact=True).first.wait_for(timeout=4000)
+    restricted.screenshot(path=".play/restricted.png")
+    for target, expected in [
+        ("dev-one", ["详情", "重置密码", "回收"]),
+        ("ai-003", ["详情"]),
+    ]:
+        buttons = (
+            restricted.locator(".grant")
+            .filter(has_text=target)
+            .get_by_role("button")
+            .all_text_contents()
+        )
+        assert buttons == expected, buttons
+
+    restricted.get_by_text("新建授权", exact=True).click(timeout=4000)
+    restricted.get_by_text("创建 1 个账号", exact=True).wait_for(timeout=4000)
+    assert restricted.locator(".names").count() == 0
+    assert restricted.get_by_text("账号数量").count() == 0
     restricted.close()
     browser.close()
     srv.shutdown()

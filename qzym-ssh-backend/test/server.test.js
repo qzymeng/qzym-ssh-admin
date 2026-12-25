@@ -92,8 +92,14 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
           trends: [],
           health: { ssh: "active" },
         };
-      if (op === "reset") return { allowAdmin: data.allowAdmin };
-      return { password: "no-log" };
+      if (op === "grant.reset") return { allowAdmin: data.allowAdmin };
+      if (op === "grant.on")
+        return {
+          credentials: [{ username: "ai-001", password: "no-log" }],
+          leases: [{ id: "a".repeat(32), username: "ai-001", mode: "on" }],
+          names: data.usernames,
+        };
+      return {};
     },
     ":memory:",
   );
@@ -176,10 +182,29 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
     });
   });
   stream.close();
-  assert.equal((await (await request("on")).json()).password, "no-log");
+  assert.equal(
+    (await (await request("on")).json()).credentials[0].password,
+    "no-log",
+  );
   assert.doesNotMatch(await (await request("operations")).text(), /no-log/);
   assert.equal(calls, 2);
   const post = (path, body) => request(path, env.ORIGIN, body);
+  assert.match(await (await request("operations")).text(), /ai-001/);
+  assert.equal((await request("inspect?id=root")).status, 400);
+  assert.equal((await request("inspect?id=" + "a".repeat(32))).status, 200);
+  assert.equal((await post("on-admin", { usernames: ["test"] })).status, 400);
+  for (const usernames of [
+    [],
+    Array(11).fill(""),
+    ["../bad"],
+    [null],
+    ["-opt"],
+  ])
+    assert.equal((await post("on", { usernames })).status, 400);
+  assert.deepEqual(
+    (await (await post("on", { usernames: ["dev", ""] })).json()).names,
+    ["dev", ""],
+  );
   const exp = (format, rec = "0-session") =>
     post("export", { rec, format, zone: "UTC" });
   assert.equal((await exp("unknown")).status, 400);
@@ -244,6 +269,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   for (const path of [
     "frames",
     "history",
+    "inspect?id=" + "a".repeat(32),
     "members",
     "directory",
     "operations",
@@ -280,7 +306,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.equal((await update(admin, ["overview"])).status, 400);
   const custom = await post("roles", {
     name: "巡检",
-    permissions: ["overview", "access", "reset", "members"],
+    permissions: ["overview", "access", "reset", "members", "on"],
   });
   const created = await custom.json();
   const role = created.roles.find((r) => r.id === created.id);
@@ -295,9 +321,29 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.equal(restricted.policy, undefined);
   assert.equal(restricted.records, undefined);
   assert.equal(
-    (await (await post("reset", { allowAdmin: true })).json()).allowAdmin,
+    (
+      await (
+        await post("reset", { id: "a".repeat(32), allowAdmin: true })
+      ).json()
+    ).allowAdmin,
     false,
   );
+  const before = calls;
+  assert.equal(
+    (await post("on", { usernames: ["", ""], allowBatch: true })).status,
+    403,
+  );
+  assert.equal(
+    (await post("on", { usernames: ["dev"], allowCustom: true })).status,
+    403,
+  );
+  assert.equal((await post("off", { id: "a".repeat(32) })).status, 403);
+  assert.equal(
+    (await post("reset", { username: "root", allowAdmin: true })).status,
+    400,
+  );
+  assert.equal(calls, before);
+  assert.equal((await post("on", {})).status, 200);
   assert.equal((await request("members")).status, 200);
   assert.equal(
     (await post("role", { id: "other", role: "admin" })).status,

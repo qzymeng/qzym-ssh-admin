@@ -312,6 +312,15 @@ export function build(env, call = agent, path = "/data/main.db") {
       res.json(data);
     });
   }
+  const grantId = /^[a-f0-9]{32}$/;
+  app.get("/api/inspect", permit("access"), async (req, res) => {
+    const id = req.query.id;
+    if (typeof id !== "string" || !grantId.test(id))
+      throw Error("无效授权编号");
+    const result = await call("inspect", { id });
+    if (!can(req.session, "access")) return res.sendStatus(403);
+    res.json(result);
+  });
   for (const op of [
     "on",
     "on-admin",
@@ -329,9 +338,62 @@ export function build(env, call = agent, path = "/data/main.db") {
           return res.status(403).json({ error: "没有断开 root 会话的权限" });
         req.body.confirm = "";
       }
-      if (op === "reset" || op === "extend")
-        req.body.allowAdmin = can(req.session, "on-admin");
-      const { key, minutes, note, days, mb, reserve, record } = req.body;
+      const create = op === "on" || op === "on-admin";
+      const grant = create || ["reset", "extend", "off"].includes(op);
+      let payload = req.body ?? {};
+      if (grant) {
+        const {
+          id,
+          minutes = 60,
+          note = "",
+          confirm,
+          usernames = [""],
+        } = payload;
+        const allowAdmin = can(req.session, "on-admin");
+        if (create) {
+          const allowBatch = can(req.session, "batchGrant");
+          const allowCustom = can(req.session, "customName");
+          if (
+            !Array.isArray(usernames) ||
+            usernames.length < 1 ||
+            usernames.length > 10 ||
+            usernames.some(
+              (name) =>
+                typeof name !== "string" ||
+                (name !== "" && !/^[a-z][a-z0-9_-]{0,30}$/.test(name)),
+            )
+          )
+            throw Error("用户名或创建数量无效");
+          if (usernames.length > 1 && !allowBatch)
+            return res.status(403).json({ error: "没有批量创建权限" });
+          if (usernames.some(Boolean) && !allowCustom)
+            return res.status(403).json({ error: "没有自定义用户名权限" });
+          if (op === "on-admin" && confirm !== "sudo")
+            throw Error("请确认 sudo 授权");
+          if (typeof note !== "string" || note.length > 180)
+            throw Error("用途最长 180 字");
+          payload = {
+            minutes,
+            note,
+            usernames,
+            confirm,
+            allowAdmin,
+            allowCustom,
+            allowBatch,
+          };
+        } else {
+          if (typeof id !== "string" || !grantId.test(id))
+            throw Error("请指定有效的授权编号");
+          payload = { id, allowAdmin };
+          if (op === "extend") payload.minutes = minutes;
+        }
+        if (
+          (create || op === "extend") &&
+          (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080)
+        )
+          throw Error("时长必须为 1 至 10080 分钟");
+      }
+      const { key, minutes, note, days, mb, reserve, record } = payload;
       const { lastInsertRowid } = log.run(
         req.session.user,
         op,
@@ -343,7 +405,9 @@ export function build(env, call = agent, path = "/data/main.db") {
           mb,
           reserve,
           record,
-          overrides: req.body.overrides,
+          overrides: payload.overrides,
+          id: grant ? payload.id : undefined,
+          usernames: create ? payload.usernames : undefined,
         }),
         "待核实",
       );
@@ -352,12 +416,37 @@ export function build(env, call = agent, path = "/data/main.db") {
           .prepare("UPDATE operations SET result=? WHERE id=?")
           .run(result, lastInsertRowid);
       try {
+        // A single-account Agent must never interpret an ID-targeted action.
         const data =
           op === "check"
             ? db.prepare("PRAGMA quick_check").get()
-            : await call(op, req.body);
+            : await call(grant ? "grant." + op : op, payload);
+        if (grant && data.leases) {
+          db.prepare("UPDATE operations SET detail=? WHERE id=?").run(
+            JSON.stringify({
+              minutes,
+              note,
+              accounts: data.leases.map(({ username, id, mode }) => ({
+                username,
+                id,
+                mode,
+              })),
+            }),
+            lastInsertRowid,
+          );
+        }
         mark("成功");
         io.emit("changed");
+        if (
+          grant &&
+          (!can(req.session, op) ||
+            !db
+              .prepare(
+                "SELECT 1 FROM sessions WHERE id=? AND expires>unixepoch()",
+              )
+              .get(req.sessionID))
+        )
+          return res.sendStatus(403);
         res.json(data);
       } catch (e) {
         mark("失败或未确认");

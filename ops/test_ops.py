@@ -199,27 +199,162 @@ class Agent(unittest.TestCase):
                 access.disconnect("B", "root")
             with self.assertRaises(ValueError):
                 access.disconnect("A", "")
-        with patch.object(access, "account"):
-            with self.assertRaises(ValueError):
-                access.manage("on", {"minutes": 0})
-            with self.assertRaises(ValueError):
-                access.manage("reset", {})
-            access.write(
-                access.LEASE, {"mode": "on-admin", "until": agent.time.time() + 100}
-            )
-            for op in ("extend", "reset"):
-                with self.assertRaisesRegex(ValueError, "sudo"):
-                    access.manage(op, {"allowAdmin": False})
-            with patch.object(access, "rotate", return_value="fake"):
-                self.assertEqual(
-                    access.manage("reset", {"allowAdmin": True})["password"], "fake"
-                )
+        with self.assertRaises(ValueError):
+            access.manage("on", {"minutes": 0})
+        with self.assertRaises(ValueError):
+            access.manage("reset", {})
 
     def test_expiration(self):
-        access.write(access.LEASE, {"until": 1})
-        with patch.object(access, "revoke") as r:
-            access.expire()
-            r.assert_called_once()
+        from types import SimpleNamespace
+
+        access.write(access.LEASE, {"until": 1, "mode": "on"})
+        with (
+            patch.object(access, "account", return_value=SimpleNamespace(pw_uid=1012)),
+            patch.object(access, "run", return_value="") as run,
+        ):
+            self.assertEqual(access.expire(), ["ai-readonly"])
+            self.assertEqual(access.lease(), {})
+            run.assert_any_call("usermod", "-p", "!", "ai-readonly")
+
+    def fake_host(self):
+        from types import SimpleNamespace
+
+        users = {}
+
+        def provision(name):
+            self.assertNotIn(name, users)
+            users[name] = 1001 + len(users)
+            return users[name]
+
+        def account(name, uid):
+            if users.get(name) != uid:
+                raise ValueError("UID mismatch")
+            return SimpleNamespace(pw_uid=uid)
+
+        for key, impl in [
+            (
+                "available",
+                lambda name: (
+                    name not in users and name not in ["root", "ai-002", "existing"]
+                ),
+            ),
+            ("account", account),
+            ("provision", provision),
+            ("check_unprivileged", lambda n: None),
+        ]:
+            patcher = patch.object(access, key, impl)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(access, "run", return_value="")
+        run = patcher.start()
+        self.addCleanup(patcher.stop)
+        return users, run
+
+    def test_grant_batch_identity_and_recovery(self):
+        users, run = self.fake_host()
+        batch = access.manage(
+            "on", dict(usernames=["", "sam", ""], allowBatch=True, allowCustom=True)
+        )
+        a, b, c = batch["leases"]
+        self.assertEqual(
+            [x["username"] for x in batch["credentials"]], ["ai-001", "sam", "ai-003"]
+        )
+        self.assertEqual(len(set(x["password"] for x in batch["credentials"])), 3)
+        self.assertNotIn("password", (access.ROOT / "grants.json").read_text())
+        self.assertEqual(access.status()["next"], "ai-004")
+        access.manage("extend", dict(id=b["id"], minutes=15, username="root"))
+        self.assertEqual(access.status()["items"][1]["until"], b["until"] + 900)
+        self.assertEqual(access.status()["items"][0]["until"], a["until"])
+        access.manage("off", dict(id=a["id"], username="sam"))
+        run.assert_any_call("usermod", "-p", "!", "ai-001")
+        with self.assertRaises(ValueError):
+            access.manage("reset", dict(id=a["id"]))
+        users["sam"] = 1999
+        with self.assertRaisesRegex(ValueError, "UID"):
+            access.manage("reset", dict(id=b["id"]))
+        with patch.object(access.time, "time", return_value=c["until"] + 10):
+            self.assertEqual(access.expire(), ["ai-003"])
+        self.assertEqual([x["username"] for x in access.status()["items"]], ["sam"])
+
+    def test_agent_grant_protocol_and_audit(self):
+        self.fake_host()
+        with self.assertRaises(ValueError):
+            agent.dispatch("on", {})
+        issued = agent.dispatch("grant.on", dict(usernames=["", ""], allowBatch=True))
+        events = agent.dispatch("history", {"type": "grant"})
+        self.assertEqual({row["user"] for row in events}, {"ai-001", "ai-003"})
+        for secret in issued["credentials"]:
+            self.assertNotIn(secret["password"], json.dumps(events))
+        first = issued["leases"][0]["id"]
+        agent.dispatch("grant.off", dict(id=first))
+        self.assertEqual(len(agent.dispatch("status", {})["items"]), 1)
+
+    def test_privilege_checks(self):
+        with (
+            patch.object(access, "run", return_value="demo") as groups,
+            patch.object(access.subprocess, "run") as sudo,
+        ):
+            result = sudo.return_value
+            result.returncode, result.stderr = 0, ""
+            result.stdout = "User demo is not allowed to run sudo on test.\n"
+            access.check_unprivileged("demo")
+            for text in [
+                "",
+                "User demo may run the following commands",
+                "User other is not allowed to run sudo on test.",
+            ]:
+                result.stdout = text
+                with self.assertRaisesRegex(ValueError, "sudo"):
+                    access.check_unprivileged("demo")
+            groups.return_value = "demo docker"
+            with self.assertRaisesRegex(ValueError, "用户组"):
+                access.check_unprivileged("demo")
+
+    def test_parallel_grants(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.fake_host()
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            batches = list(pool.map(lambda _: access.manage("on", {}), range(5)))
+        self.assertEqual(len(set(b["leases"][0]["username"] for b in batches)), 5)
+        self.assertEqual(len(access.status()["items"]), 5)
+
+    def test_conflicts_sudo_and_partial_failure(self):
+        users, run = self.fake_host()
+        for names in [
+            ["root"],
+            ["existing"],
+            ["a", "a"],
+            ["../x"],
+            ["test bad"],
+            ["a"] * 11,
+        ]:
+            with self.assertRaises(ValueError):
+                access.manage(
+                    "on", dict(usernames=names, allowBatch=True, allowCustom=True)
+                )
+        for invalid in [dict(usernames=["", ""]), dict(usernames=["bob"])]:
+            with self.assertRaises(ValueError):
+                access.manage("on", invalid)
+        with self.assertRaises(ValueError):
+            access.manage("on-admin", dict(confirm="sudo"))
+        self.assertFalse(users)
+        admin = access.manage("on-admin", dict(confirm="sudo", allowAdmin=True))[
+            "leases"
+        ][0]
+        for op in ("extend", "reset", "off"):
+            with self.assertRaisesRegex(ValueError, "sudo"):
+                access.manage(op, dict(id=admin["id"], mode="on"))
+        with patch.object(
+            access, "rotate", side_effect=["secret", RuntimeError("mock failure")]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "mock failure"):
+                access.manage("on", dict(usernames=["", ""], allowBatch=True))
+        self.assertEqual(access.status()["items"], [admin])
+        run.assert_any_call("usermod", "-p", "!", "ai-003")
+        run.assert_any_call("usermod", "-p", "!", "ai-004")
+        access.manage("off", dict(id=admin["id"], allowAdmin=True))
+        self.assertEqual(access.status()["items"], [])
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Unix socket")
     def test_socket(self):

@@ -19,6 +19,7 @@ import {
   UserFilled,
 } from "@element-plus/icons-vue";
 import Members from "./Members.vue";
+import Grants from "./Grants.vue";
 import Roles from "./Roles.vue";
 import RecordingPolicy from "./RecordingPolicy.vue";
 import { io } from "socket.io-client";
@@ -104,14 +105,17 @@ const history = ref<any[]>([]),
   offset = ref(0),
   filter = ref(""),
   selected = ref<any[]>([]);
-const minutes = ref(60),
-  note = ref(""),
-  secret = ref(""),
-  details = ref<any>(),
+const details = ref<any>(),
   player = ref<any>(),
   policy = ref<any>(),
   now = ref(Date.now() / 1000);
-const lease = computed(() => data.value.account?.lease || {}),
+const grants = computed(() => data.value?.account?.items ?? []),
+  running = computed(() =>
+    grants.value.filter((item: any) => !item.state && item.until > now.value),
+  ),
+  nearest = computed(() =>
+    Math.min(...running.value.map((item: any) => item.until)),
+  ),
   rows = computed(() =>
     data.value.sessions.filter((s: any) =>
       [s.user, s.ip, s.tty].join(" ").includes(filter.value),
@@ -153,7 +157,6 @@ function expired() {
   page.value = 0;
   user.value = null;
   data.value = null;
-  secret.value = "";
   player.value = null;
   details.value = null;
   history.value = [];
@@ -256,8 +259,7 @@ async function act(op: string, extra: any = {}) {
   if (busy.value) return;
   busy.value = true;
   try {
-    let confirm =
-      op === "on-admin" ? "sudo" : extra.user === "root" ? "root" : "";
+    let confirm = extra.user === "root" ? "root" : "";
     if (confirm)
       await ElMessageBox.prompt(
         "此操作涉及最高权限，请输入 " + confirm + " 确认。",
@@ -273,16 +275,12 @@ async function act(op: string, extra: any = {}) {
         { type: "warning" },
       );
     const result = await api(op, {
-      minutes: minutes.value,
-      note: note.value,
       ...extra,
       confirm,
     });
-    if (result.password) secret.value = result.password;
     ElMessage.success(
       op === "check" ? "检查结果 " + result.quick_check : "操作完成",
     );
-    if (op === "off") note.value = "";
     await refresh();
     if (page.value === 4) await records();
   } catch (e: any) {
@@ -328,14 +326,6 @@ function recording(session: any) {
 }
 function bytes(n: number) {
   return (n / 1048576).toFixed(1) + " MB";
-}
-async function copy() {
-  try {
-    await navigator.clipboard.writeText(secret.value);
-    ElMessage.success("密码已复制");
-  } catch {
-    ElMessage.warning("请手动复制");
-  }
 }
 </script>
 <template>
@@ -504,24 +494,22 @@ async function copy() {
               </section>
               <section v-if="can('access')" class="access">
                 <div class="line">
-                  <h3>AI 临时授权</h3>
+                  <h3>临时授权</h3>
                   <span class="push"></span><el-icon><Key /></el-icon>
                 </div>
-                <code>ai-readonly @ qzym.top</code
-                ><b>{{
-                  lease.until ? duration(lease.until - now) : "未授权"
-                }}</b>
+                <code>SSH · qzym.top</code>
+                <b>{{ running.length }} 个生效中</b>
                 <p>
                   {{
-                    lease.mode === "on-admin"
-                      ? "管理员 · sudo"
-                      : lease.until
-                        ? "普通用户"
+                    running.length
+                      ? "最近到期 · " + duration(nearest - now)
+                      : grants.length
+                        ? "等待回收 " + grants.length + " 个账号"
                         : "当前无托管授权"
                   }}
                 </p>
                 <el-button @click="go(2)"
-                  >{{ lease.until ? "管理授权" : "配置授权" }} →</el-button
+                  >{{ grants.length ? "管理授权" : "配置授权" }} →</el-button
                 >
               </section>
             </div>
@@ -599,100 +587,17 @@ async function copy() {
               ></el-table
             >
           </section>
-          <div class="grid" v-if="page === 2 && can('access')">
-            <section>
-              <h3>ai-readonly</h3>
-              <p>托管授权 · {{ lease.mode || "未开启" }} {{ lease.note }}</p>
-              <h2 v-if="lease.until">
-                {{ duration(lease.until - now) }} · {{ date(lease.until) }} 到期
-              </h2>
-              <p
-                v-if="
-                  lease.until ? can('extend') : can('on') || can('on-admin')
-                "
-              >
-                授权时间（分钟）
-              </p>
-              <el-input-number
-                v-if="
-                  lease.until ? can('extend') : can('on') || can('on-admin')
-                "
-                v-model="minutes"
-                :min="1"
-                :max="10080"
-              />
-              <p v-if="!lease.until && (can('on') || can('on-admin'))">
-                <el-input
-                  v-model="note"
-                  placeholder="填写授权用途"
-                  maxlength="180"
-                />
-              </p>
-              <p>
-                普通账号仍可修改有写入权限的文件。管理员能改变系统配置，回收无法撤销已有更改。
-              </p>
-              <div class="line">
-                <template v-if="!lease.until"
-                  ><el-button type="primary" v-if="can('on')" @click="act('on')"
-                    >开启普通权限</el-button
-                  ><el-button
-                    type="warning"
-                    v-if="can('on-admin')"
-                    @click="act('on-admin')"
-                    >授予管理员</el-button
-                  ></template
-                >
-                <template v-else
-                  ><el-button
-                    type="primary"
-                    v-if="
-                      can('extend') &&
-                      (lease.mode !== 'on-admin' || can('on-admin'))
-                    "
-                    @click="act('extend')"
-                    >延长时间</el-button
-                  ><el-button
-                    v-if="
-                      can('reset') &&
-                      (lease.mode !== 'on-admin' || can('on-admin'))
-                    "
-                    @click="act('reset')"
-                    >重置密码</el-button
-                  ></template
-                >
-                <el-button
-                  type="danger"
-                  plain
-                  v-if="can('off')"
-                  @click="act('off')"
-                  >立即回收</el-button
-                >
-              </div>
-              <el-button
-                v-if="can('history')"
-                link
-                type="primary"
-                @click="
-                  kind = 'grant';
-                  go(4);
-                "
-                >查看授权历史 →</el-button
-              >
-            </section>
-            <section>
-              <h3>账号检查</h3>
-              <template v-if="data.account.exists"
-                ><p>用户组 · {{ data.account.groups }}</p>
-                <p>密码状态 · {{ data.account.password }}</p>
-                <p>authorized_keys 字节数 · {{ data.account.keys }}</p>
-                <p>定时任务 · {{ data.account.cron ? "存在" : "未发现" }}</p>
-                <p>
-                  用户服务 · {{ data.account.services ? "存在" : "未发现" }}
-                </p></template
-              >
-              <p v-else>未找到账号</p>
-            </section>
-          </div>
+          <Grants
+            v-if="page === 2 && can('access')"
+            :account="data.account"
+            :permissions="user.permissions"
+            :now="now"
+            @refresh="refresh"
+            @history="
+              kind = 'grant';
+              go(4);
+            "
+          />
           <section v-if="page === 3 && audit">
             <h3>最近 300 条录像</h3>
             <p>
@@ -923,16 +828,6 @@ async function copy() {
           >保存昵称</el-button
         ></el-form
       ></el-dialog
-    >
-    <el-dialog
-      title="临时密码 · 关闭后无法再次查看"
-      :model-value="!!secret"
-      @close="secret = ''"
-      width="min(92%,480px)"
-      destroy-on-close
-      ><code>ssh ai-readonly@qzym.top</code>
-      <pre>{{ secret }}</pre>
-      <el-button type="primary" @click="copy">复制密码</el-button></el-dialog
     >
     <el-dialog
       title="会话详情"

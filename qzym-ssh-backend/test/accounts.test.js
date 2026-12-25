@@ -58,6 +58,8 @@ test("migrate existing members, edit roles, reject unsafe changes and revoke aff
   for (const permissions of [
     [],
     ["unknown"],
+    ["access", "customName"],
+    ["access", "batchGrant"],
     ["export"],
     ["manage"],
     ["sessions", "root"],
@@ -89,6 +91,31 @@ test("migrate existing members, edit roles, reject unsafe changes and revoke aff
   db.close();
 });
 
+test("upgrade only adds creation options once to an admin with existing create access", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE sessions(body TEXT)");
+  accounts(db, new Set(["owner"]));
+  const update = db.prepare("UPDATE roles SET grants=? WHERE id=?");
+  const original = ["access", "on", "members", "assign", "manage"];
+  update.run(JSON.stringify(original), "admin");
+  update.run(JSON.stringify(["access", "on"]), "operator");
+  db.exec("PRAGMA user_version=3");
+  const list = accounts(db, new Set());
+  assert.deepEqual(
+    new Set(list.current("owner").permissions),
+    new Set([...original, "customName", "batchGrant"]),
+  );
+  assert.deepEqual(
+    list.roles("owner").find((r) => r.id === "operator").permissions,
+    ["access", "on"],
+  );
+  update.run(JSON.stringify(original), "admin");
+  assert.deepEqual(
+    new Set(accounts(db, new Set()).current("owner").permissions),
+    new Set(original),
+  );
+  db.close();
+});
 test("first boot imports admins only once and role changes revoke target sessions", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE sessions(body TEXT)");

@@ -1,6 +1,15 @@
 import os, sys, sqlite3, subprocess, time, re, json, socketserver, threading, shutil, traceback
 from pathlib import Path
-from access import ROOT, run, status, manage, sessions, disconnect, expire
+from access import (
+    ROOT,
+    run,
+    status,
+    manage,
+    sessions,
+    disconnect,
+    expire,
+    inspect_account,
+)
 
 SOCKET = ROOT / "socket/agent.sock"
 FLAG = Path("/run/qzym-ssh-record")
@@ -419,15 +428,25 @@ def dispatch(op, d):
             return disconnect(d["key"], d.get("confirm"))
         if op == "status":
             return status()
-        if op in ("on", "on-admin", "off", "extend", "reset"):
+        if op == "inspect":
+            return inspect_account(d)
+        if op in (
+            "grant.on",
+            "grant.on-admin",
+            "grant.off",
+            "grant.extend",
+            "grant.reset",
+        ):
+            op = op.split(".", 1)[1]
             result = manage(op, d)
-            event(
-                db,
-                int(time.time()),
-                "grant",
-                "ai-readonly",
-                op + " " + json.dumps(result["lease"], ensure_ascii=False),
-            )
+            for item in result["leases"]:
+                event(
+                    db,
+                    int(time.time()),
+                    "grant",
+                    item["username"],
+                    op + " " + json.dumps(item, ensure_ascii=False),
+                )
             return result
         raise ValueError("不支持的操作")
 
@@ -449,9 +468,11 @@ class Handler(socketserver.StreamRequestHandler):
 if __name__ == "__main__":
     os.umask(0o077)
     if sys.argv[1:] == ["expire"]:
-        if expire() and DB.exists():
+        expired = expire()
+        if expired and DB.exists():
             with connect() as db:
-                event(db, int(time.time()), "grant", "ai-readonly", "已自动回收")
+                for name in expired:
+                    event(db, int(time.time()), "grant", name, "已自动回收")
     else:
         initialize()
         SOCKET.unlink(missing_ok=True)

@@ -231,18 +231,13 @@ def system():
             ("tlog", "tlog-rec"),
             ("auditd", "auditctl"),
             ("cron", "crontab"),
+            ("sudo", "sudo"),
         ]
         if not shutil.which(exe)
     ]
     if missing:
         cmd("apt-get", "update")
         cmd("apt-get", "install", "-y", *missing)
-    if not out("getent", "passwd", "ai-readonly", ok=False):
-        check(
-            not Path("/home/ai-readonly").exists(),
-            "主目录已存在，请核实 ai-readonly 账号",
-        )
-        cmd("useradd", "-m", "-s", "/bin/bash", "-e", "1970-01-02", "ai-readonly")
     cmd("systemctl", "enable", "--now", "auditd")
     rules = [
         "-a always,exit -F arch=b64 -S execve,execveat -F auid!=unset -k qzym_exec",

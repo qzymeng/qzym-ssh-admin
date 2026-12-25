@@ -113,7 +113,6 @@ export function accounts(db, admins) {
       throw e;
     }
   }
-  db.exec("PRAGMA user_version=3");
   function current(id) {
     if (!id) return;
     const row = identity.get(id);
