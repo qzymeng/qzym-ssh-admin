@@ -87,6 +87,58 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "容器名称冲突"):
                 m.preflight(True)
 
+    def test_precheck_before_activation(self):
+        m.atomic(m.ACTIVE, "abc123")
+
+        def build_web(*args, **kw):
+            if args[:2] == ("docker", "run") and "--env-file" not in args:
+                web = next((m.R / "releases").glob("*/web"))
+                (web / "index.html").write_text("new")
+            elif "--env-file" in args:
+                self.assertIn("27183:27183", args)
+                self.assertIn("--read-only", args)
+                self.assertIn(":memory:", args[-1])
+                self.assertNotIn("-v", args)
+                raise RuntimeError("image unreadable")
+
+        with (
+            patch.object(m.os, "geteuid", return_value=0),
+            patch.object(m.shutil, "which", return_value="test"),
+            patch.object(m, "cmd", side_effect=build_web),
+            patch.object(m, "preflight"),
+            patch.object(m, "prepare"),
+            patch.object(m, "activate") as activate,
+            patch.object(m, "compose"),
+            patch.object(m.shutil, "copytree"),
+        ):
+            (m.R / "releases").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "image unreadable"):
+                m.main("deploy", "publish")
+            activate.assert_not_called()
+            self.assertEqual(m.ACTIVE.read_text(), "abc123")
+            self.assertFalse((m.R / "pending").exists())
+
+    def test_diagnostics_on_unhealthy(self):
+        release = "abc123"
+        folder = m.R / "releases" / release / "agent"
+        folder.mkdir(parents=True)
+        for f in ("agent.py", "access.py"):
+            (folder / f).write_text("test")
+        with (
+            patch.object(m, "system"),
+            patch.object(m, "agent_check"),
+            patch.object(m, "compose", side_effect=RuntimeError("unhealthy")),
+            patch.object(m.subprocess, "run") as logs,
+            patch.object(m, "publish") as publish,
+        ):
+            logs.return_value.stdout = "EACCES " + m.cfg["CLIENT_SECRET"]
+            with self.assertRaisesRegex(RuntimeError, "unhealthy"):
+                m.activate(release)
+            publish.assert_not_called()
+            path = m.R / "backend-failure-abc123.log"
+            self.assertEqual(path.read_text(), "EACCES [已隐藏]")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
     def test_backup_restore(self):
         release = "abc123"
 

@@ -342,22 +342,64 @@ def build(release):
     )
     check((web / "index.html").stat().st_size > 0, "前端构建失败")
     compose(release, "build", "backend")
+    check_backend_image(release)
 
 
-def activate(release):
+def check_backend_image(release):
+    """Exercise module loading and initialization before touching the running release."""
+    uid = cfg["APP_ID"]
+    print("检查新版后端镜像", release, "运行 UID", uid, flush=True)
+    cmd(
+        "docker", "run", "--rm", "--network", "none", "--read-only",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+        "--user", uid + ":" + uid, "--env-file", R / "backend.env",
+        NAME + ":" + release, "node", "--input-type=module", "-e",
+        "import {build} from './src/server.js';"
+        "const {db,io}=build(process.env,undefined,':memory:');"
+        "await io.close();db.close();",
+    )
+
+
+def save_failure(release):
+    """Persist diagnostics before Compose replaces the failed container."""
+    try:
+        result = subprocess.run(
+            ["docker", "logs", "--tail", "100", NAME],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", timeout=10,
+        )
+        path = R / ("backend-failure-" + release + ".log")
+        message = result.stdout
+        for key in ("CLIENT_SECRET", "M2M_SECRET", "SESSION_SECRET"):
+            if cfg.get(key):
+                message = message.replace(cfg[key], "[已隐藏]")
+        atomic(path, message)
+        print("后端启动日志已保存至", path, flush=True)
+    except Exception as exc:
+        print("未能保存启动日志", exc, flush=True)
+
+
+def activate(release, *, rollback=False):
     folder = R / "releases" / release
     OPT.mkdir(exist_ok=True)
     for name in ("agent.py", "access.py"):
         atomic(OPT / name, (folder / "agent" / name).read_text())
     system()
     agent_check()
-    compose(release, "up", "-d", "--no-build", "--wait", "--wait-timeout", "100")
+    try:
+        compose(release, "up", "-d", "--no-build", "--wait", "--wait-timeout", "100")
+    except Exception:
+        save_failure(release)
+        raise
     publish(folder / "web")
     atomic(ACTIVE, release)
     atomic(
         CONF, "".join(k + "=" + v + "\n" for k, v in dict(cfg, RELEASE=release).items())
     )
-    print("发布成功", release, cfg["ORIGIN"], "反向代理配置见 ops/openresty.conf")
+    if rollback:
+        print("已恢复旧版本", release, "本次更新未生效", flush=True)
+    else:
+        print("发布成功", release, cfg["ORIGIN"], "反向代理配置见 ops/openresty.conf")
 
 
 def backup():
@@ -579,7 +621,8 @@ def main(action, *args):
     except Exception:
         if old:
             print("更新失败，尝试切回上个版本", old)
-            activate(old)
+            activate(old, rollback=True)
+            pending.unlink(missing_ok=True)
         raise
     pending.unlink()
 

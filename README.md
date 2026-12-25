@@ -84,6 +84,8 @@ bash deploy.sh status
 
 ## 更新、失败与回退
 
+更新在切换版本前会用容器运行身份单独加载候选镜像，在无网络、只读文件系统和内存数据库中检查后端模块与初始化。预检失败时旧服务继续运行。若切换时 Compose 健康检查失败，脚本会尝试在回滚前将最近 100 行容器日志保存为 `.runtime/backend-failure-<发布号>.log`。日志仅限本机管理员查看，分享前请检查并隐藏敏感内容。显示“已恢复旧版本”表示更新未生效，Git 提交号不能单独证明运行版本。可通过 `cat .runtime/active` 核对当前发布号。
+
 `bash deploy.sh` 仅在 GitHub origin 且工作区干净时快进拉取当前分支上游。端口、命名或路径冲突会停止。脚本互斥运行。构建用临时 Node 容器，后端按唯一标签构建。准备完成后更新 Agent，等待容器健康再切换首页。已有版本激活失败时尝试切回旧镜像、Agent 和前端，不能撤销系统包安装、审计规则变更或新写入的业务数据。当前只有初始表结构。以后涉及不兼容迁移前先备份，并在隔离环境演练恢复。
 
 首装中断请排除错误后再次执行部署命令。已有 pending 的未完成首装会重试激活原发布。检查 `journalctl -u qzym-ssh-agent -u qzym-ssh-expire`、`docker logs qzym-ssh-backend`、`systemctl status qzym-ssh-expire.timer`。502 检查 OpenResty 网络和代理地址，认证失败核对 issuer、回调、sub 和 HTTPS 请求头。auditd 规则锁定时应由主机管理员协调加载，不要清空其他项目的规则。
