@@ -13,6 +13,7 @@ type Grant = {
   state?: string;
 };
 const props = defineProps<{
+  initialSearch?: string;
   account: { items: Grant[]; next: string };
   permissions: string[];
   now: number;
@@ -20,7 +21,7 @@ const props = defineProps<{
 const emit = defineEmits(["refresh", "history"]);
 const can = (key: string) => props.permissions.includes(key);
 const rows = computed(() => props.account?.items ?? []);
-const filter = ref("");
+const filter = ref(props.initialSearch ?? "");
 const visible = computed(() =>
   rows.value.filter((item) =>
     (item.username + " " + (item.note || ""))
@@ -171,8 +172,11 @@ function active(row: Grant) {
       </div>
       <div class="grant" v-for="row in visible" :key="row.id">
         <div class="identity">
-          <strong>{{ row.username }}</strong
-          ><small class="sub" v-if="row.note">{{ row.note }}</small>
+          <strong>{{ row.username }}</strong><small
+            class="sub"
+            v-if="row.note"
+            >{{ row.note }}</small
+          >
         </div>
         <el-tag
           :disable-transitions="true"

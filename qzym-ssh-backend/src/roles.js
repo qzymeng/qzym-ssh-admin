@@ -8,6 +8,8 @@ export const catalog = [
       ["sessions", "查看会话与进程"],
       ["disconnect", "断开普通会话", "sessions"],
       ["root", "断开 root 会话", "disconnect", true],
+      ["hostAccounts", "查看主机账号"],
+      ["removeAccount", "移除本地主机账号", "hostAccounts", true],
     ],
   ],
   [
@@ -126,6 +128,20 @@ export function roleStore(db) {
     db.exec("PRAGMA user_version=4");
   }
   const read = db.prepare("SELECT * FROM roles WHERE id=?");
+  if (db.prepare("PRAGMA user_version").get().user_version < 5) {
+    const previous = JSON.parse(read.get("admin").grants);
+    const added = ["hostAccounts", "removeAccount"];
+    // Only migrate an unrestricted built-in administrator. Respect narrowed roles.
+    if (
+      all.every((key) => added.includes(key) || previous.includes(key)) &&
+      added.some((key) => !previous.includes(key))
+    ) {
+      db.prepare(
+        "UPDATE roles SET grants=?,revision=revision+1 WHERE id='admin'",
+      ).run(JSON.stringify(all));
+    }
+    db.exec("PRAGMA user_version=5");
+  }
   const removeSessions = db.prepare(
     "DELETE FROM sessions WHERE json_extract(body,'$.user') IN (SELECT id FROM members WHERE role=?)",
   );

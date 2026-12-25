@@ -9,6 +9,9 @@ from access import (
     disconnect,
     expire,
     inspect_account,
+    account_list,
+    remove_account,
+    locked,
 )
 
 SOCKET = ROOT / "socket/agent.sock"
@@ -397,30 +400,54 @@ def dispatch(op, d):
                     (d["rec"], int(d.get("after", 0))),
                 )
             ]
+        if op == "hostAccounts":
+            with locked():
+                return account_list()
+        if op == "removeAccount":
+            with locked():
+                remove_account(d)
+                p = policy(db)
+                if p["overrides"].pop(d["username"], None) is not None:
+                    db.execute(
+                        "INSERT OR REPLACE INTO state VALUES('policy',?)",
+                        (json.dumps(p),),
+                    )
+                    db.commit()
+                    publish_policy(p)
+                event(
+                    db,
+                    int(time.time()),
+                    "account",
+                    d["username"],
+                    "移除本地账号，保留家目录，UID " + str(d["uid"]),
+                )
+                return {"ok": True}
         if op == "policy":
-            if type(d["record"]) != bool:
-                raise ValueError("录制参数错误")
-            for key, low, high in [
-                ("days", 1, 3650),
-                ("mb", 64, 1048576),
-                ("reserve", 128, 1048576),
-            ]:
-                if type(d[key]) != int or not low <= d[key] <= high:
-                    raise ValueError("策略超出范围")
-            p = {k: d[k] for k in DEFAULT}
-            overrides = d.get("overrides", policy(db)["overrides"])
-            users = set(ssh_users()) | set(policy(db)["overrides"])
-            if not isinstance(overrides, dict) or any(
-                name not in users or type(value) != bool
-                for name, value in overrides.items()
-            ):
-                raise ValueError("SSH 账号或录制配置无效")
-            p["overrides"] = overrides
-            db.execute(
-                "INSERT OR REPLACE INTO state VALUES('policy',?)", (json.dumps(p),)
-            )
-            publish_policy(p)
-            return p
+            with locked():
+                if type(d["record"]) != bool:
+                    raise ValueError("录制参数错误")
+                for key, low, high in [
+                    ("days", 1, 3650),
+                    ("mb", 64, 1048576),
+                    ("reserve", 128, 1048576),
+                ]:
+                    if type(d[key]) != int or not low <= d[key] <= high:
+                        raise ValueError("策略超出范围")
+                p = {k: d[k] for k in DEFAULT}
+                overrides = d.get("overrides", policy(db)["overrides"])
+                users = set(ssh_users()) | set(policy(db)["overrides"])
+                if not isinstance(overrides, dict) or any(
+                    name not in users or type(value) != bool
+                    for name, value in overrides.items()
+                ):
+                    raise ValueError("SSH 账号或录制配置无效")
+                p["overrides"] = overrides
+                db.execute(
+                    "INSERT OR REPLACE INTO state VALUES('policy',?)", (json.dumps(p),)
+                )
+                db.commit()
+                publish_policy(p)
+                return p
         if op == "clean":
             cleanup(db)
             return health

@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-const props = defineProps<{ policy: any; users: string[] }>();
-const search = ref("");
+const props = defineProps<{
+  policy: any;
+  users: string[];
+  initialSearch?: string;
+}>();
+const search = ref(props.initialSearch ?? "");
 const names = computed(() =>
   Array.from(
     new Set([...(props.users || []), ...Object.keys(props.policy.overrides)]),

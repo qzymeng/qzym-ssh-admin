@@ -60,6 +60,7 @@ test("migrate existing members, edit roles, reject unsafe changes and revoke aff
     ["unknown"],
     ["access", "customName"],
     ["access", "batchGrant"],
+    ["removeAccount"],
     ["export"],
     ["manage"],
     ["sessions", "root"],
@@ -113,6 +114,32 @@ test("upgrade only adds creation options once to an admin with existing create a
   assert.deepEqual(
     new Set(accounts(db, new Set()).current("owner").permissions),
     new Set(original),
+  );
+  db.close();
+});
+test("host account rights migrate once and only to a full administrator", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE sessions(body TEXT)");
+  const list = accounts(db, new Set(["owner"]));
+  const full = list.current("owner").permissions;
+  const previous = full.filter(
+    (k) => !["hostAccounts", "removeAccount"].includes(k),
+  );
+  assert.equal(previous.length, full.length - 2);
+  const update = db.prepare("UPDATE roles SET grants=? WHERE id=?");
+  update.run(JSON.stringify(previous), "admin");
+  update.run(JSON.stringify(previous), "operator");
+  db.exec("PRAGMA user_version=4");
+  const next = accounts(db, new Set());
+  assert.deepEqual(next.current("owner").permissions, full);
+  assert.deepEqual(
+    next.roles().find((r) => r.id === "operator").permissions,
+    previous,
+  );
+  update.run(JSON.stringify(previous), "admin");
+  assert.deepEqual(
+    accounts(db, new Set()).current("owner").permissions,
+    previous,
   );
   db.close();
 });

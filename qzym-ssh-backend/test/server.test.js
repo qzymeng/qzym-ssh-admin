@@ -92,6 +92,15 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
           trends: [],
           health: { ssh: "active" },
         };
+      if (op === "hostAccounts") return [{ username: "demo", uid: 1002 }];
+      if (op === "removeAccount") {
+        assert.deepEqual(data, {
+          username: "demo",
+          uid: 1002,
+          confirm: "demo",
+        });
+        return { ok: true };
+      }
       if (op === "grant.reset") return { allowAdmin: data.allowAdmin };
       if (op === "grant.on")
         return {
@@ -189,6 +198,45 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.doesNotMatch(await (await request("operations")).text(), /no-log/);
   assert.equal(calls, 2);
   const post = (path, body) => request(path, env.ORIGIN, body);
+  const removal = {
+    username: "demo",
+    uid: 1002,
+    confirm: "demo",
+    force: true,
+    removeHome: true,
+  };
+  const prior = calls;
+  for (const [username, uid] of [
+    ["root", 1002],
+    ["demo", 0],
+    ["demo", 27183],
+    ["daemon", 1],
+  ]) {
+    assert.equal(
+      (await post("removeAccount", { username, uid, confirm: username }))
+        .status,
+      403,
+    );
+  }
+  assert.equal(
+    (await post("removeAccount", { ...removal, confirm: "other" })).status,
+    400,
+  );
+  assert.equal(
+    (await post("removeAccount", { ...removal, username: "-r", confirm: "-r" }))
+      .status,
+    400,
+  );
+  assert.equal(calls, prior);
+  assert.equal((await post("removeAccount", removal)).status, 200);
+  assert.ok(
+    (await (await request("operations")).json()).some(
+      (r) =>
+        r.action === "removeAccount" &&
+        r.result === "成功" &&
+        JSON.parse(r.detail).uid === 1002,
+    ),
+  );
   assert.match(await (await request("operations")).text(), /ai-001/);
   assert.equal((await request("inspect?id=root")).status, 400);
   assert.equal((await request("inspect?id=" + "a".repeat(32))).status, 200);
@@ -270,6 +318,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
     "frames",
     "history",
     "inspect?id=" + "a".repeat(32),
+    "hostAccounts",
     "members",
     "directory",
     "operations",
@@ -306,7 +355,14 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.equal((await update(admin, ["overview"])).status, 400);
   const custom = await post("roles", {
     name: "巡检",
-    permissions: ["overview", "access", "reset", "members", "on"],
+    permissions: [
+      "overview",
+      "access",
+      "reset",
+      "members",
+      "on",
+      "hostAccounts",
+    ],
   });
   const created = await custom.json();
   const role = created.roles.find((r) => r.id === created.id);
@@ -328,7 +384,9 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
     ).allowAdmin,
     false,
   );
+  assert.equal((await request("hostAccounts")).status, 200);
   const before = calls;
+  assert.equal((await post("removeAccount", removal)).status, 403);
   assert.equal(
     (await post("on", { usernames: ["", ""], allowBatch: true })).status,
     403,

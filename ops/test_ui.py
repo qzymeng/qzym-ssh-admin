@@ -86,6 +86,36 @@ host = dict(
 
 def route(r):
     name = r.request.url.split("?")[0].split("/")[-1]
+    if name == "hostAccounts":
+
+        def account(user, uid, shell="/bin/bash", reason="", managed=False):
+            return dict(
+                username=user,
+                uid=uid,
+                shell=shell,
+                home="/root" if uid == 0 else "/home/" + user,
+                reason=reason,
+                managed=managed,
+                local=True,
+                interactive="nologin" not in shell,
+                password="locked" if user == "ops" else "set",
+                expired=False,
+            )
+
+        r.fulfill(
+            json=[
+                account("root", 0, reason="根账号受保护"),
+                account("ops", 1001, "/usr/bin/zsh"),
+                account("dev-one", 1002, reason="请先回收临时授权", managed=True),
+                account("staging", 1003),
+                account("daemon", 1, "/usr/sbin/nologin", "系统账号受保护"),
+            ]
+        )
+        return
+    if name == "removeAccount":
+        assert r.request.post_data_json == dict(username="ops", uid=1001, confirm="ops")
+        r.fulfill(json={"ok": True})
+        return
     if name == "on":
         assert r.request.post_data_json["usernames"] == ["dev-team", ""]
         r.fulfill(
@@ -261,6 +291,7 @@ with (
         for label in (
             "在线会话",
             "临时授权",
+            "主机账号",
             "终端录像",
             "审计记录",
             "操作日志",
@@ -281,6 +312,42 @@ with (
                 page.get_by_text("权限已更新", exact=True).wait_for(timeout=4000)
             else:
                 page.locator("h1").filter(has_text=label).wait_for(timeout=3000)
+            if label == "主机账号":
+                listings = page.locator(".directory .entry")
+                page.get_by_text("根账号受保护", exact=True).wait_for(timeout=4000)
+                assert (
+                    listings.filter(has_text="根账号")
+                    .get_by_text("移除", exact=True)
+                    .count()
+                    == 0
+                )
+                assert page.get_by_text("daemon", exact=True).count() == 0
+                assert page.get_by_text("密码锁定", exact=True).count() == 1
+                assert page.get_by_text("管理授权", exact=True).count() == 1
+                page.screenshot(path=f".play/host-{width}.png", full_page=True)
+                page.get_by_role("button", name="全部账号").click(timeout=4000)
+                page.get_by_text("daemon", exact=True).wait_for(timeout=4000)
+                page.get_by_placeholder("搜索用户名、UID 或 Shell").fill("zsh")
+                page.get_by_role("button", name="移除", exact=True).click(timeout=4000)
+                confirm = page.get_by_role("button", name="确认移除", exact=True)
+                field = page.get_by_placeholder("输入 ops 确认移除")
+                field.fill("root")
+                assert confirm.is_disabled()
+                field.fill("ops")
+                confirm.click(timeout=4000)
+                page.get_by_text("已移除 ops，家目录已保留").wait_for(timeout=4000)
+                page.wait_for_timeout(400)
+                page.get_by_placeholder("搜索用户名、UID 或 Shell").fill("root")
+                page.get_by_role("button", name="录制设置", exact=True).click(
+                    timeout=4000
+                )
+                assert page.get_by_placeholder("搜索主机账号").input_value() == "root"
+                page.get_by_text("查看主机账号 →").click(timeout=4000)
+                page.get_by_text("管理授权", exact=True).click(timeout=4000)
+                assert (
+                    page.get_by_placeholder("搜索用户名或用途").input_value()
+                    == "dev-one"
+                )
             if label == "临时授权":
                 page.get_by_text("dev-one", exact=True).first.wait_for(timeout=4000)
                 page.screenshot(path=f".play/list-{width}.png", full_page=True)
@@ -306,6 +373,12 @@ with (
                 page.screenshot(path=f".play/roles-{width}.png", full_page=True)
                 page.get_by_role("button", name="新建角色").click()
                 page.get_by_label("角色名称").fill("夜间巡检")
+                delete_account = page.get_by_role("checkbox", name="移除本地主机账号")
+                view_accounts = page.get_by_role("checkbox", name="查看主机账号")
+                delete_account.check()
+                assert view_accounts.is_checked()
+                view_accounts.uncheck()
+                assert not delete_account.is_checked()
                 batch = page.get_by_role("checkbox", name="批量创建账号")
                 assert batch.is_disabled()
                 page.get_by_role("checkbox", name="创建普通账号").check()
@@ -430,6 +503,22 @@ with (
     restricted.get_by_text("创建 1 个账号", exact=True).wait_for(timeout=4000)
     assert restricted.locator(".names").count() == 0
     assert restricted.get_by_text("账号数量").count() == 0
+    restricted.route(
+        "**/api/me",
+        lambda r: r.fulfill(
+            json=dict(
+                user="demo",
+                roleName="主机只读",
+                role="custom",
+                permissions=["hostAccounts"],
+            )
+        ),
+    )
+    restricted.reload(wait_until="networkidle")
+    restricted.get_by_text("根账号受保护", exact=True).wait_for(timeout=4000)
+    assert restricted.locator("nav button").all_text_contents() == ["主机账号"]
+    for action in ["移除", "录制设置", "管理授权"]:
+        assert restricted.get_by_role("button", name=action, exact=True).count() == 0
     restricted.close()
     browser.close()
     srv.shutdown()

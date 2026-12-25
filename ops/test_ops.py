@@ -310,6 +310,125 @@ class Agent(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "用户组"):
                 access.check_unprivileged("demo")
 
+    def test_host_inventory_and_local_removal_guards(self):
+        import pwd, grp
+
+        def entry(name, uid, shell="/bin/bash"):
+            return pwd.struct_passwd((name, "x", uid, uid, "", "/home/" + name, shell))
+
+        users = [
+            entry("root", 0),
+            entry("alias", 0),
+            entry("system", 100),
+            entry("ops", 1010, "/bin/sh"),
+            entry("directory", 1011),
+            entry("locked", 1012, "/usr/sbin/nologin"),
+            entry("expired", 1013),
+            entry("managed", 1014),
+            entry("shared", 1015),
+            entry("duplicate", 1015),
+            entry("service", 27183),
+            entry("demo", 1016),
+        ]
+        local = {u.pw_name: u.pw_uid for u in users if u.pw_name != "directory"}
+        access.write(
+            self.root / "grants.json",
+            dict(next=1, items=[dict(username="managed", uid=1014)]),
+        )
+
+        def remove(name, uid, confirm=None):
+            return agent.dispatch(
+                "removeAccount",
+                dict(
+                    username=name, uid=uid, confirm=name if confirm is None else confirm
+                ),
+            )
+
+        # No system account command can run during these tests.
+        with (
+            patch.object(access, "run", return_value="0 0\n1001 1001") as command,
+            patch.object(access, "sessions", return_value=[]) as online,
+            patch.object(access, "local_users", return_value=local),
+            patch.object(
+                access,
+                "login_states",
+                return_value={"ops": ("locked", False), "expired": ("set", True)},
+            ),
+            patch.object(pwd, "getpwall", return_value=users),
+            patch.object(
+                pwd,
+                "getpwnam",
+                side_effect=lambda n: next(u for u in users if u.pw_name == n),
+            ),
+            patch.object(
+                pwd,
+                "getpwuid",
+                side_effect=lambda uid: next(u for u in users if u.pw_uid == uid),
+            ),
+            patch.object(grp, "getgrnam", side_effect=KeyError),
+        ):
+            rows = {r["username"]: r for r in agent.dispatch("hostAccounts", {})}
+            self.assertTrue(rows["ops"]["interactive"])
+            self.assertEqual(rows["ops"]["password"], "locked")
+            self.assertFalse(rows["locked"]["interactive"])
+            self.assertTrue(rows["expired"]["expired"])
+            for name in (
+                "root",
+                "alias",
+                "system",
+                "directory",
+                "managed",
+                "shared",
+                "duplicate",
+                "service",
+            ):
+                self.assertTrue(rows[name]["reason"])
+                with self.assertRaises(ValueError):
+                    remove(name, rows[name]["uid"])
+            for args in [
+                ("ops", 0),
+                ("root", 1010),
+                ("ops", 1010, "other"),
+                ("ops", 1016),
+                ("-rf", 1010),
+            ]:
+                with self.assertRaises(ValueError):
+                    remove(*args)
+            online.return_value = [dict(user="ops")]
+            with self.assertRaisesRegex(ValueError, "会话"):
+                remove("ops", 1010)
+            online.return_value = []
+            command.return_value = "1010 0"
+            with self.assertRaisesRegex(ValueError, "进程"):
+                remove("ops", 1010)
+            command.return_value = "0 0"
+            with patch.object(pwd, "getpwnam", return_value=entry("ops", 0)):
+                with self.assertRaisesRegex(ValueError, "身份"):
+                    remove("ops", 1010)
+            self.assertFalse(
+                any(c.args[0] == "userdel" for c in command.call_args_list)
+            )
+            agent.dispatch(
+                "policy", dict(agent.DEFAULT, overrides={"demo": True, "root": True})
+            )
+            self.assertTrue(remove("demo", 1016)["ok"])
+            command.assert_called_with("userdel", "--", "demo")
+            with agent.connect() as db:
+                self.assertEqual(agent.policy(db)["overrides"], {"root": True})
+            self.assertFalse(access.available("demo"))
+            self.assertIn(1016, access.removed_ids()["uids"])
+            with (
+                patch.object(pwd, "getpwall", return_value=[entry("another", 1015)]),
+                patch.object(grp, "getgrall", return_value=[]),
+            ):
+                options = access.grant_id_options()
+                self.assertEqual(options[1], "1017")
+                self.assertIn("GID_MIN=1017", options)
+            self.assertEqual(
+                agent.dispatch("history", {"type": "account"})[0]["user"], "demo"
+            )
+            self.assertNotIn("1016=", agent.FLAG.read_text())
+
     def test_parallel_grants(self):
         from concurrent.futures import ThreadPoolExecutor
 

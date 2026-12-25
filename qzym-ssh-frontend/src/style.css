@@ -351,6 +351,15 @@ pre {
 header .mobile {
   display: none;
 }
+@media (max-height: 930px) {
+  nav button {
+    padding-block: 11px;
+  }
+  nav small,
+  footer small {
+    margin-top: 20px;
+  }
+}
 @media (max-width: 1020px) {
   .grid {
     display: block;

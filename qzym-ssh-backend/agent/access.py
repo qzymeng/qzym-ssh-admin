@@ -138,9 +138,183 @@ def persist(state, item):
         save(state)
 
 
+def local_users():
+    # Match the local account file to NSS. Never pass a directory-only name to userdel.
+    users = {}
+    for line in Path("/etc/passwd").read_text(errors="replace").splitlines():
+        fields = line.split(":")
+        if len(fields) == 7 and fields[2].isdigit():
+            users[fields[0]] = int(fields[2])
+    return users
+
+
+def login_states():
+    # Only return status and expiry. No authentication data leaves this function.
+    result = {}
+    today = int(time.time() // 86400)
+    try:
+        with Path("/etc/shadow").open(errors="replace") as source:
+            for line in source:
+                fields = line.rstrip("\n").split(":")
+                if len(fields) < 8:
+                    continue
+                expired = fields[7].isdigit() and int(fields[7]) <= today
+                result[fields[0]] = (
+                    "locked"
+                    if fields[1].startswith(("!", "*"))
+                    else "set"
+                    if fields[1]
+                    else "empty",
+                    expired,
+                )
+    except OSError:
+        pass
+    return result
+
+
+def account_list():
+    import pwd
+    from collections import Counter
+
+    local = local_users()
+    states = login_states()
+    managed = {x["username"] for x in read_state()["items"]}
+    users = list(pwd.getpwall())
+    counts = Counter(u.pw_uid for u in users)
+    names = Counter(u.pw_name for u in users)
+    result = []
+    for user in users:
+        name, uid = user.pw_name, user.pw_uid
+        shell = user.pw_shell or "/bin/sh"
+        is_local = local.get(name) == uid
+        password, expired = (
+            states.get(name, ("unknown", False)) if is_local else ("unknown", False)
+        )
+        interactive = (
+            os.path.basename(shell)
+            not in ("nologin", "false", "true", "sync", "halt", "shutdown")
+            and os.path.isabs(shell)
+            and os.path.isfile(shell)
+            and os.access(shell, os.X_OK)
+        )
+        reason = ""
+        if name == "root" or uid == 0:
+            reason = "根账号受保护"
+        elif not is_local:
+            reason = "由外部目录管理"
+        elif not 1000 <= uid <= 60000 or uid == 27183:
+            reason = "系统账号受保护"
+        elif counts[uid] != 1 or names[name] != 1:
+            reason = "账号身份不唯一"
+        elif not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,62}[$]?", name):
+            reason = "请在主机核实用户名"
+        elif name in managed:
+            reason = "请先回收临时授权"
+        result.append(
+            dict(
+                username=name,
+                uid=uid,
+                home=user.pw_dir,
+                shell=shell,
+                local=is_local,
+                password=password,
+                expired=expired,
+                interactive=interactive,
+                managed=name in managed,
+                reason=reason,
+            )
+        )
+    return sorted(
+        result,
+        key=lambda x: (x["uid"] != 0, not x["interactive"], x["uid"], x["username"]),
+    )
+
+
+def removed_ids():
+    file = ROOT / "removed.json"
+    return (
+        json.loads(file.read_text())
+        if file.exists()
+        else {"names": [], "uids": [], "gids": []}
+    )
+
+
+def remove_account(data):
+    """Caller holds the same lock as grant creation, expiry and policy updates."""
+    import pwd, grp
+
+    name, uid = data.get("username"), data.get("uid")
+    if not isinstance(name, str) or data.get("confirm") != name or type(uid) != int:
+        raise ValueError("请核对要移除的用户名和 UID")
+    row = next(
+        (u for u in account_list() if u["username"] == name and u["uid"] == uid), None
+    )
+    if not row:
+        raise ValueError("账号身份已变化，请刷新后重试")
+    if row["reason"]:
+        raise ValueError(row["reason"])
+    if any(s["user"] == name for s in sessions()):
+        raise ValueError("账号仍有在线 SSH 会话，请先断开")
+    processes = run("ps", "-e", "-o", "ruid=,euid=")
+    if not processes or str(uid) in processes.split():
+        raise ValueError("账号仍有进程或无法确认状态，请先在主机核实")
+    user = pwd.getpwnam(name)
+    if (
+        uid == 0
+        or name == "root"
+        or user.pw_uid != uid
+        or pwd.getpwuid(uid).pw_name != name
+        or local_users().get(name) != uid
+        or user.pw_dir != row["home"]
+        or (user.pw_shell or "/bin/sh") != row["shell"]
+    ):
+        raise ValueError("账号身份已变化，请刷新后重试")
+    # Files are retained. Don't hand their numeric ownership to later temporary accounts.
+    reserved = removed_ids()
+    for key, value in (("names", name), ("uids", uid), ("gids", user.pw_gid)):
+        if value not in reserved[key]:
+            reserved[key].append(value)
+    try:
+        gid = grp.getgrnam(name).gr_gid
+        if gid not in reserved["gids"]:
+            reserved["gids"].append(gid)
+    except KeyError:
+        pass
+    write(ROOT / "removed.json", reserved)
+    run("userdel", "--", name)
+
+
+def grant_id_options():
+    reserved = removed_ids()
+    if not reserved["uids"]:
+        return ["-K", "UID_MAX=27182", "-K", "GID_MAX=27182"]
+    import pwd, grp
+
+    unavailable = set(reserved["uids"] + reserved["gids"])
+    for user in pwd.getpwall():
+        unavailable.update((user.pw_uid, user.pw_gid))
+    unavailable.update(g.gr_gid for g in grp.getgrall())
+    start = 1 + max((n for n in unavailable if 1000 <= n < 27183), default=999)
+    for number in (*range(start, 27183), *range(1000, start)):
+        if number not in unavailable:
+            return [
+                "-u",
+                str(number),
+                "-K",
+                "UID_MAX=27182",
+                "-K",
+                f"GID_MIN={number}",
+                "-K",
+                f"GID_MAX={number}",
+            ]
+    raise ValueError("无可用的临时账号 UID 或 GID")
+
+
 def available(name):
     import pwd, grp
 
+    if name in removed_ids()["names"]:
+        return False
     if name in ("root", USER, "nobody", "sudo", "docker") or os.path.lexists(
         "/home/" + name
     ):
@@ -302,10 +476,7 @@ def provision(name):
         "/home/" + name,
         "-s",
         "/bin/bash",
-        "-K",
-        "UID_MAX=27182",
-        "-K",
-        "GID_MAX=27182",
+        *grant_id_options(),
         "-K",
         "HOME_MODE=0700",
         "-e",
@@ -315,6 +486,9 @@ def provision(name):
     user = account(name)
     if user.pw_gid == 27183:
         raise ValueError("账号与服务组冲突")
+    reserved = removed_ids()
+    if user.pw_uid in reserved["uids"] or user.pw_gid in reserved["gids"]:
+        raise ValueError("账号编号与已移除的账号冲突，已拒绝激活")
     return user.pw_uid
 
 

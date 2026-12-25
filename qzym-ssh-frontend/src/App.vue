@@ -5,6 +5,7 @@ import {
   Monitor,
   Connection,
   Key,
+  Postcard,
   VideoCamera,
   Files,
   Setting,
@@ -19,6 +20,7 @@ import {
   UserFilled,
 } from "@element-plus/icons-vue";
 import Members from "./Members.vue";
+import HostAccounts from "./HostAccounts.vue";
 import Grants from "./Grants.vue";
 import Roles from "./Roles.vue";
 import RecordingPolicy from "./RecordingPolicy.vue";
@@ -31,6 +33,7 @@ const menu = [
   "运行概览",
   "在线会话",
   "临时授权",
+  "主机账号",
   "终端录像",
   "审计记录",
   "操作日志",
@@ -42,6 +45,7 @@ const icons = [
   Monitor,
   Connection,
   Key,
+  Postcard,
   VideoCamera,
   Files,
   Clock,
@@ -53,6 +57,7 @@ const pages = [
   "overview",
   "sessions",
   "access",
+  "hostAccounts",
   "frames",
   "history",
   "operations",
@@ -69,9 +74,11 @@ function visible(n: number) {
   return can(pages[n]);
 }
 function heading(i: number) {
-  const start = i >= 6 ? 6 : i >= 3 ? 3 : 0;
+  const start = i >= 7 ? 7 : i >= 4 ? 4 : 0;
   if (pages.slice(start, i).some(can)) return "";
-  return ["主机管理", "安全审计", "配置"][start / 3];
+  return ["主机管理", "安全审计", "配置"][
+    start === 0 ? 0 : start === 4 ? 1 : 2
+  ];
 }
 const profile = ref(false),
   nickname = ref("");
@@ -105,6 +112,16 @@ const history = ref<any[]>([]),
   offset = ref(0),
   filter = ref(""),
   selected = ref<any[]>([]);
+const hostAccounts = ref<InstanceType<typeof HostAccounts>>();
+const accountSearch = ref("");
+function focusAccount(destination: number, username: string) {
+  go(destination);
+  accountSearch.value = username;
+}
+function removedAccount(name: string) {
+  if (policy.value) delete policy.value.overrides[name];
+  refresh();
+}
 const details = ref<any>(),
   player = ref<any>(),
   policy = ref<any>(),
@@ -128,6 +145,7 @@ const types: Record<string, string> = {
   exec: "程序执行",
   file: "文件变更",
   grant: "临时授权",
+  account: "主机账号",
 };
 const actions: Record<string, string> = {
   login: "后台登录",
@@ -142,6 +160,7 @@ const actions: Record<string, string> = {
   off: "回收权限",
   extend: "延长授权",
   reset: "重置密码",
+  removeAccount: "移除主机账号",
   disconnect: "断开会话",
   clean: "清理数据",
   policy: "调整策略",
@@ -167,6 +186,7 @@ window.addEventListener("expired", expired);
 async function refresh() {
   if (!user.value) return;
   try {
+    hostAccounts.value?.load();
     const needHost = [
       "overview",
       "sessions",
@@ -182,6 +202,15 @@ async function refresh() {
         ...result.policy,
         overrides: { ...result.policy.overrides },
       };
+    if (result.policy && result.sshUsers) {
+      for (const name of Object.keys(policy.value.overrides)) {
+        if (
+          !result.sshUsers.includes(name) &&
+          !Object.hasOwn(result.policy.overrides, name)
+        )
+          delete policy.value.overrides[name];
+      }
+    }
     last.value = new Date().toLocaleTimeString();
     error.value = "";
   } catch (e: any) {
@@ -190,7 +219,7 @@ async function refresh() {
 }
 async function records() {
   try {
-    if (page.value === 5) logs.value = await api("operations");
+    if (page.value === 6) logs.value = await api("operations");
     else
       history.value = await api(
         "history?" +
@@ -206,13 +235,14 @@ async function records() {
 }
 function go(n: number) {
   if (!visible(n)) return;
+  accountSearch.value = "";
   page.value = n;
   mobile.value = false;
   filter.value = "";
   selected.value = [];
 }
 watch(page, (n) => {
-  if (n === 4 || n === 5) {
+  if (n === 5 || n === 6) {
     offset.value = 0;
     records();
   }
@@ -282,7 +312,7 @@ async function act(op: string, extra: any = {}) {
       op === "check" ? "检查结果 " + result.quick_check : "操作完成",
     );
     await refresh();
-    if (page.value === 4) await records();
+    if (page.value === 5) await records();
   } catch (e: any) {
     if (e.message) ElMessage.error(e.message);
   } finally {
@@ -413,7 +443,7 @@ function bytes(n: number) {
           aria-label="刷新"
           @click="
             refresh();
-            [4, 5].includes(page) && records();
+            [5, 6].includes(page) && records();
           "
         />
       </header>
@@ -425,16 +455,16 @@ function bytes(n: number) {
           :closable="false"
         />
         <Members
-          v-if="page === 7 && can('members')"
+          v-if="page === 8 && can('members')"
           :me="user.user"
           :my-name="displayName"
           :editable="can('assign')"
-          @roles="go(8)"
+          @roles="go(9)"
         /><Roles
-          v-else-if="page === 8 && can('members')"
+          v-else-if="page === 9 && can('members')"
           :editable="can('manage')"
           :own="user.role"
-          @members="go(7)"
+          @members="go(8)"
           @revoked="expired"
         /><template v-else-if="data">
           <div class="line heading">
@@ -589,16 +619,27 @@ function bytes(n: number) {
           </section>
           <Grants
             v-if="page === 2 && can('access')"
+            :initial-search="accountSearch"
             :account="data.account"
             :permissions="user.permissions"
             :now="now"
             @refresh="refresh"
             @history="
               kind = 'grant';
-              go(4);
+              go(5);
             "
           />
-          <section v-if="page === 3 && audit">
+          <HostAccounts
+            v-if="page === 3 && can('hostAccounts')"
+            ref="hostAccounts"
+            :editable="can('removeAccount')"
+            :grants="can('access')"
+            :settings="can('settings')"
+            @removed="removedAccount"
+            @grants="focusAccount(2, $event)"
+            @recording="focusAccount(7, $event)"
+          />
+          <section v-if="page === 4 && audit">
             <h3>最近 300 条录像</h3>
             <p>
               当前策略 ·
@@ -634,7 +675,7 @@ function bytes(n: number) {
               ></el-table
             >
           </section>
-          <section v-if="page === 4">
+          <section v-if="page === 5">
             <div class="line">
               <el-select
                 clearable
@@ -702,7 +743,7 @@ function bytes(n: number) {
               >下一页</el-button
             >
           </section>
-          <section v-if="page === 5">
+          <section v-if="page === 6">
             <h3>最近 500 次管理操作</h3>
             <el-table :data="logs"
               ><el-table-column label="时间" width="180"
@@ -725,15 +766,28 @@ function bytes(n: number) {
                 width="120"
             /></el-table>
           </section>
-          <div v-if="page === 6 && can('settings')" class="grid">
+          <div v-if="page === 7 && can('settings')" class="grid">
             <section>
-              <h3>录制与自动清理</h3>
+              <div class="line">
+                <h3>录制与自动清理</h3>
+                <span class="push"></span>
+                <el-button
+                  v-if="can('hostAccounts')"
+                  link
+                  type="primary"
+                  @click="go(3)"
+                  >查看主机账号 →</el-button
+                >
+              </div>
               <p>默认规则包含 root。请事先告知使用者，录制不采集隐藏按键。</p>
               <el-form label-position="top" :disabled="!can('policy')"
                 ><el-form-item label="默认录制新会话"
                   ><el-switch v-model="policy.record"
                 /></el-form-item>
-                <RecordingPolicy :policy="policy" :users="data.sshUsers" />
+                <RecordingPolicy
+                  :policy="policy"
+                  :users="data.sshUsers"
+                  :initial-search="accountSearch" />
                 <el-form-item label="审计保留天数"
                   ><el-input-number v-model="policy.days" :min="1" :max="3650"
                 /></el-form-item>
@@ -766,7 +820,7 @@ function bytes(n: number) {
                   link
                   type="primary"
                   v-if="can('members')"
-                  @click="go(7)"
+                  @click="go(8)"
                   >管理用户权限 →</el-button
                 >
               </section>

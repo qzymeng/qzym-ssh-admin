@@ -312,6 +312,47 @@ export function build(env, call = agent, path = "/data/main.db") {
       res.json(data);
     });
   }
+  app.get("/api/hostAccounts", permit("hostAccounts"), async (req, res) => {
+    const rows = await call("hostAccounts", {});
+    if (!can(req.session, "hostAccounts")) return res.sendStatus(403);
+    res.json(rows);
+  });
+  app.post("/api/removeAccount", permit("removeAccount"), async (req, res) => {
+    if (!can(req.session, "hostAccounts")) return res.sendStatus(403);
+    const { username, uid, confirm } = req.body ?? {};
+    if (
+      typeof username !== "string" ||
+      !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,62}[$]?$/.test(username) ||
+      !Number.isSafeInteger(uid) ||
+      confirm !== username
+    )
+      throw Error("请准确输入要移除的主机用户名");
+    if (username === "root" || uid < 1000 || uid > 60000 || uid === 27183)
+      return res
+        .status(403)
+        .json({ error: "不能移除 root 或受保护的系统账号" });
+    const { lastInsertRowid } = log.run(
+      req.session.user,
+      "removeAccount",
+      JSON.stringify({ username, uid }),
+      "待核实",
+    );
+    try {
+      const result = await call("removeAccount", { username, uid, confirm });
+      db.prepare("UPDATE operations SET result=? WHERE id=?").run(
+        "成功",
+        lastInsertRowid,
+      );
+      io.emit("changed");
+      res.json(result);
+    } catch (e) {
+      db.prepare("UPDATE operations SET result=? WHERE id=?").run(
+        "失败或未确认",
+        lastInsertRowid,
+      );
+      throw e;
+    }
+  });
   const grantId = /^[a-f0-9]{32}$/;
   app.get("/api/inspect", permit("access"), async (req, res) => {
     const id = req.query.id;
