@@ -26,6 +26,7 @@ def initialize():
           id INTEGER PRIMARY KEY, ts INTEGER, rec TEXT, user TEXT, sid TEXT, pid TEXT,
           pos INTEGER, output TEXT, source TEXT UNIQUE, timing TEXT);
         CREATE INDEX IF NOT EXISTS recordings ON frames(rec,id);
+        CREATE TABLE IF NOT EXISTS recording_info (rec TEXT PRIMARY KEY, ip TEXT, tty TEXT);
         CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY,value TEXT);
         """)
         publish_policy(policy(db))
@@ -69,6 +70,31 @@ def event(db, ts, kind, user, detail, source=None):
     )
 
 
+def capture_origin(db, rec, sid, user, ts):
+    # Never associate old journal entries with a recycled systemd session number.
+    if not re.fullmatch("[a-zA-Z0-9]+", sid) or abs(time.time() - ts) > 90:
+        return
+    if db.execute("SELECT 1 FROM recording_info WHERE rec=?", (rec,)).fetchone():
+        return
+    try:
+        fields = dict(
+            line.split("=", 1)
+            for line in run("loginctl", "show-session", sid, check=False).splitlines()
+            if "=" in line
+        )
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        fields = {}
+    if fields.get("Name") != user or fields.get("Service") not in (
+        "sshd",
+        "sshd-session",
+    ):
+        fields = {}
+    db.execute(
+        "INSERT OR IGNORE INTO recording_info VALUES(?,?,?)",
+        (rec, fields.get("RemoteHost", ""), fields.get("TTY", "")),
+    )
+
+
 def journal(db, j):
     msg = j.get("MESSAGE")
     if not isinstance(msg, str):
@@ -90,6 +116,7 @@ def journal(db, j):
             )
             if scope:
                 sid = scope[1]
+        capture_origin(db, j["_UID"] + "-" + rec, sid, user, t)
         db.execute(
             "INSERT OR IGNORE INTO frames(ts,rec,user,sid,pid,pos,output,source,timing) VALUES(?,?,?,?,?,?,?,?,?)",
             (
@@ -231,6 +258,7 @@ def cleanup(db):
             break
         if not active(row["pid"]):
             db.execute("DELETE FROM frames WHERE rec=?", (row["rec"],))
+            db.execute("DELETE FROM recording_info WHERE rec=?", (row["rec"],))
             db.commit()
     for _ in range(20):
         if not full():
@@ -324,6 +352,34 @@ def dispatch(op, d):
                     ),
                 )
             ]
+        if op == "snapshot":
+            row = db.execute(
+                """SELECT f.rec,f.user,f.sid,f.pid,i.ip,i.tty,min(f.ts) start,
+                max(f.ts) last,max(f.id) until,count(*) total
+                FROM frames f LEFT JOIN recording_info i ON i.rec=f.rec
+                WHERE f.rec=? GROUP BY f.rec""",
+                (d["rec"],),
+            ).fetchone()
+            if not row:
+                raise ValueError("录像不存在或已被清理")
+            end = db.execute(
+                "SELECT pos,timing FROM frames WHERE id=?", (row["until"],)
+            ).fetchone()
+            if not end:
+                raise ValueError("录像已被清理")
+            duration = end["pos"] + sum(map(int, re.findall(r"\+(\d+)", end["timing"])))
+            return dict(row, active=active(row["pid"]), duration=duration)
+        if op == "export_frames":
+            page, size = [], 0
+            for row in db.execute(
+                "SELECT id,pos,output,timing FROM frames WHERE rec=? AND id>? AND id<=? ORDER BY id LIMIT 100",
+                (d["rec"], int(d["after"]), int(d["until"])),
+            ):
+                page.append(dict(row))
+                size += len(row["output"]) + len(row["timing"])
+                if size >= 512 * 1024:
+                    break
+            return page
         if op == "frames":
             return [
                 dict(r)

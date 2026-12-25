@@ -116,6 +116,7 @@ const actions: Record<string, string> = {
   role: "变更权限",
   logout: "退出登录",
   play: "查看录像",
+  export: "导出录像",
   on: "普通授权",
   "on-admin": "管理员授权",
   off: "回收权限",

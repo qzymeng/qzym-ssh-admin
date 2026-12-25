@@ -45,6 +45,18 @@ host = dict(
 
 def route(r):
     name = r.request.url.split("?")[0].split("/")[-1]
+    if name == "export":
+        data = r.request.post_data_json
+        assert data["rec"] == "test" and data["zone"]
+        fmt = data["format"]
+        ext = "html" if fmt == "html" else "txt"
+        r.fulfill(
+            headers={
+                "Content-Disposition": f'attachment; filename="ssh_demo_{fmt}.{ext}"'
+            },
+            body="fixture file",
+        )
+        return
     if name == "trends":
         q = parse_qs(urlparse(r.request.url).query)
         a, b, step, offset = [
@@ -79,7 +91,12 @@ def route(r):
             "operations": [],
             "history": [],
             "frames": [
-                dict(id=1, pos=0, output="first\r\nsecond\r\n", timing=">7+2000>8")
+                dict(
+                    id=1,
+                    pos=0,
+                    output="first\r\n⠋ Container demo Waiting 1.0s\r\n⠙ Container demo Waiting 1.1s\r\n✔ Container demo Healthy 1.2s\r\nremote: Counting objects: 12% (1/8)\rremote: Counting objects: 100% (8/8), done.\r\nsecond",
+                    timing=">7+2000",
+                )
             ]
             if "after=0" in r.request.url
             else [],
@@ -186,7 +203,34 @@ with (
             if label in ("在线会话", "终端录像"):
                 page.get_by_text("实时旁观", exact=True).first.click()
                 page.get_by_text("second", exact=True).wait_for(timeout=4000)
-                assert page.locator(".output time").count() == 2
+                assert page.locator(".transcript details").count() == 2
+                assert (
+                    page.locator(".transcript progress").get_attribute("value") == "100"
+                )
+                assert page.locator(".transcript").evaluate(
+                    "el=>el.scrollWidth<=el.clientWidth"
+                )
+                page.locator(".transcript summary").first.click()
+                page.get_by_text("⠋ Container demo Waiting 1.0s", exact=True).wait_for()
+                page.locator(".el-dialog:visible").screenshot(
+                    path=f".play/recording-{width}.png"
+                )
+                page.get_by_text("原始过程", exact=True).click()
+                assert page.locator(".transcript .output time").count() == 7
+                page.get_by_text("智能过程", exact=True).click()
+                if label == "在线会话":
+                    for title, filename in [
+                        ("智能过程 TXT", "smart.txt"),
+                        ("原始过程 TXT", "raw.txt"),
+                        ("完整过程 HTML", "html.html"),
+                    ]:
+                        page.get_by_text("导出", exact=True).click()
+                        with page.expect_download(timeout=5000) as download:
+                            page.get_by_text(title, exact=True).click()
+                        assert (
+                            download.value.suggested_filename == "ssh_demo_" + filename
+                        )
+                        assert download.value.path().read_text() == "fixture file"
                 page.get_by_text("终端回放", exact=True).click()
                 page.locator(".xterm").wait_for(timeout=5000)
                 page.keyboard.press("Escape")

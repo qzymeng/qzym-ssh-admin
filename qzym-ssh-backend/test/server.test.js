@@ -20,8 +20,41 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   let calls = 0;
   const { server, db, io } = build(
     env,
-    async (op) => {
+    async (op, data) => {
       calls++;
+      if (op === "snapshot") {
+        if (data.rec === "missing") throw Error("录像已被清理");
+        return {
+          rec: data.rec,
+          user: "root",
+          sid: "7",
+          start: 0,
+          duration: 101000,
+          active: true,
+          total: 101,
+          until: 101,
+        };
+      }
+      if (op === "export_frames") {
+        assert.equal(data.until, 101);
+        return Array.from(
+          { length: Math.min(100, 101 - data.after) },
+          (_, idx) => {
+            const id = data.after + idx + 1;
+            return {
+              id,
+              pos: id * 1000,
+              timing: "",
+              output:
+                id === 1
+                  ? "<script>alert('bad')</script>\r\n"
+                  : id === 101
+                    ? "✔ Container test Healthy 101.0s\r\nlast"
+                    : "⠋ Container test Waiting " + id + ".0s\r\n",
+            };
+          },
+        );
+      }
       return op === "overview" ? {} : { password: "no-log" };
     },
     ":memory:",
@@ -109,6 +142,43 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.doesNotMatch(await (await request("operations")).text(), /no-log/);
   assert.equal(calls, 2);
   const post = (path, body) => request(path, env.ORIGIN, body);
+  const exp = (format, rec = "0-session") =>
+    post("export", { rec, format, zone: "UTC" });
+  assert.equal((await exp("unknown")).status, 400);
+  assert.equal((await exp("html", "missing")).status, 400);
+  const raw = await exp("raw");
+  assert.match(
+    raw.headers.get("content-disposition"),
+    /ssh_root_19700101_000000_raw\.txt/,
+  );
+  const rawText = await raw.text();
+  assert.equal((rawText.match(/Waiting/g) || []).length, 99);
+  assert.match(rawText, /\[00:01:41\] last/);
+  assert.match(rawText, /快照截至/);
+  const smart = await (await exp("smart")).text();
+  assert.match(smart, /Healthy.*合并 100 行/);
+  assert.doesNotMatch(smart, /Waiting/);
+  const html = await (await exp("html")).text();
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /<details><summary>.*Healthy/);
+  assert.equal((html.match(/Waiting/g) || []).length, 99);
+  assert.match(html, /last[\s\S]*<\/html>$/);
+  const logs = await (await request("operations")).json();
+  assert.equal(
+    logs.filter((x) => x.action === "export" && x.result === "成功").length,
+    3,
+  );
+  assert.ok(
+    logs.some((x) => x.action === "export" && x.result === "失败或中断"),
+  );
+  assert.equal(
+    (await post("role", { id: "guest", role: "auditor" })).status,
+    200,
+  );
+  login("guest");
+  assert.equal((await exp("smart")).status, 200);
+  login("admin");
   assert.equal(
     (await post("role", { id: "admin", role: "disabled" })).status,
     400,
@@ -118,6 +188,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
     200,
   );
   login("guest");
+  assert.equal((await exp("smart")).status, 403);
   for (const path of [
     "frames",
     "history",

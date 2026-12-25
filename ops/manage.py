@@ -334,6 +334,9 @@ def build(release):
         "-v",
         str(BASE / "qzym-ssh-frontend") + ":/src:ro",
         "-v",
+        str(BASE / "qzym-ssh-backend/src/transcript.ts")
+        + ":/qzym-ssh-backend/src/transcript.ts:ro",
+        "-v",
         str(web) + ":/output",
         "node:24-bookworm-slim",
         "sh",

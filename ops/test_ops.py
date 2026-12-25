@@ -164,6 +164,32 @@ class Agent(unittest.TestCase):
         frames = agent.dispatch("frames", dict(rec="0-rec"))
         self.assertEqual(frames[0]["output"], "OK")
         self.assertNotIn("not stored", json.dumps(frames))
+        with agent.connect() as db:
+            with patch.object(
+                agent,
+                "run",
+                return_value="Name=root\nService=sshd\nTTY=pts/2\nRemoteHost=192.0.2.3",
+            ):
+                agent.capture_origin(db, "0-rec", "3", "root", agent.time.time())
+            db.execute("UPDATE frames SET timing='>1+500>1'")
+        snap = agent.dispatch("snapshot", dict(rec="0-rec"))
+        self.assertEqual(
+            (snap["ip"], snap["tty"], snap["duration"]), ("192.0.2.3", "pts/2", 1000)
+        )
+        with agent.connect() as db:
+            db.execute(
+                "INSERT INTO frames(rec,pid,ts,pos,output,timing) VALUES('0-rec','32',3,1200,'later','')"
+            )
+        exported = agent.dispatch(
+            "export_frames", dict(rec="0-rec", after=0, until=snap["until"])
+        )
+        self.assertEqual([r["output"] for r in exported], ["OK"])
+        with self.assertRaises(ValueError):
+            agent.dispatch("snapshot", dict(rec="missing"))
+        with patch.object(agent, "active", return_value=False):
+            agent.dispatch("clean", {})
+        with agent.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM recording_info").fetchone())
 
     def test_guards(self):
         with patch.object(

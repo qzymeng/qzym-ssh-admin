@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  computed,
   ref,
   nextTick,
   onMounted,
@@ -7,7 +8,16 @@ import {
   shallowRef,
   triggerRef,
 } from "vue";
-import { transcript, type Line } from "./transcript";
+import {
+  decodeFrame,
+  transcript,
+  foldLine,
+  summary,
+  type Line,
+  type Group,
+} from "../../qzym-ssh-backend/src/transcript";
+import { ElMessage } from "element-plus";
+import { Download, ArrowDown } from "@element-plus/icons-vue";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { api, duration } from "./api";
@@ -18,22 +28,69 @@ const props = defineProps<{ row: any }>(),
   limit = ref(1),
   rate = ref(1),
   error = ref("");
-const full = ref(true),
+const mode = ref<"smart" | "raw" | "play">("smart"),
+  full = computed(() => mode.value !== "play"),
+  groups = shallowRef<Group[]>([]),
+  downloading = ref(false),
   scroller = ref<HTMLElement>(),
   follow = ref(!!props.row.active),
   lines = shallowRef<Line[]>([]);
 const writeLine = transcript(props.row.start, lines.value);
+const expanded = ref(new Set<number>());
+function showRefreshes(event: Event, first: number) {
+  if ((event.target as HTMLDetailsElement).open) {
+    expanded.value.add(first);
+    follow.value = false;
+  } else expanded.value.delete(first);
+}
 function newest() {
   nextTick(() => {
     if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight;
   });
 }
-function toggle() {
-  full.value = !full.value;
+function toggle(next: "smart" | "raw" | "play") {
+  if (mode.value === next) return;
+  mode.value = next;
   if (!full.value) {
     playing.value = true;
     seek(props.row.active ? limit.value : 0);
   } else if (follow.value) newest();
+}
+async function download(format: string) {
+  if (downloading.value) return;
+  downloading.value = true;
+  try {
+    const response = await fetch("/api/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rec: props.row.rec,
+        format,
+        zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      }),
+    });
+    if (response.status === 401) window.dispatchEvent(new Event("expired"));
+    const filename = response.headers
+      .get("Content-Disposition")
+      ?.match(/filename="([\w.-]+)"/)?.[1];
+    if (!response.ok || !filename) {
+      const msg = await response.json().catch(() => null);
+      throw Error(msg?.error || "导出失败，请检查登录状态和权限");
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e: any) {
+    ElMessage.error(
+      e instanceof TypeError ? "导出中断，请重新下载" : e.message,
+    );
+  } finally {
+    downloading.value = false;
+  }
 }
 let rows: any[] = [],
   index = 0,
@@ -45,10 +102,7 @@ let rows: any[] = [],
   carry = "";
 const exits = ref<{ pos: number; rc: number }[]>([]);
 function append(frame: any) {
-  const text = Array.from(String(frame.output));
-  let pos = frame.pos,
-    start = 0;
-  function emit(output: string) {
+  function emit(output: string, pos: number) {
     rows.push({ pos, output });
     writeLine(output, pos);
     carry += output;
@@ -56,18 +110,9 @@ function append(frame: any) {
       exits.value.push({ pos, rc: Number(match[1]) });
     carry = carry.slice(carry.lastIndexOf("\x07") + 1).slice(-20);
   }
-  for (const hit of String(frame.timing).matchAll(
-    /([+>\]=])(\d+)(?:x(\d+))?/g,
-  )) {
-    const n = Number(hit[2]);
-    if (hit[1] === "+") pos += n;
-    else if (hit[1] === "=") rows.push({ pos, cols: n, lines: Number(hit[3]) });
-    else {
-      emit(text.slice(start, start + n).join(""));
-      start += n;
-    }
-  }
-  if (start < text.length) emit(text.slice(start).join(""));
+  decodeFrame(frame, emit, (pos, cols, lines) =>
+    rows.push({ pos, cols, lines }),
+  );
   cursor = frame.id;
 }
 const term = new Terminal({
@@ -110,6 +155,11 @@ async function load() {
     if (closed) return;
     batch.forEach(append);
     if (batch.length) {
+      // A frame may finish the previous line and make it join the preceding group.
+      const tail = groups.value.splice(-2);
+      for (let i = tail[0]?.first ?? 0; i < lines.value.length; i++)
+        foldLine(groups.value, lines.value[i], i);
+      triggerRef(groups);
       triggerRef(lines);
       if (follow.value && full.value) newest();
     }
@@ -134,22 +184,48 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="line modes">
-    <el-button :type="full ? 'primary' : 'default'" @click="!full && toggle()"
-      >完整过程</el-button
-    >
-    <el-button :type="!full ? 'primary' : 'default'" @click="full && toggle()"
-      >终端回放</el-button
+    <div class="tabs">
+      <button
+        v-for="(label, key) in {
+          smart: '智能过程',
+          raw: '原始过程',
+          play: '终端回放',
+        }"
+        :key="key"
+        :aria-pressed="mode === key"
+        @click="toggle(key)"
+      >
+        {{ label }}
+      </button>
+    </div>
+    <el-dropdown trigger="click" @command="download" :disabled="downloading">
+      <el-button :icon="Download" :loading="downloading"
+        >{{ downloading ? "导出中" : "导出" }}<el-icon><ArrowDown /></el-icon
+      ></el-button>
+      <template #dropdown>
+        <el-dropdown-menu>
+          <el-dropdown-item command="smart">智能过程 TXT</el-dropdown-item>
+          <el-dropdown-item command="raw">原始过程 TXT</el-dropdown-item>
+          <el-dropdown-item command="html" divided
+            >完整过程 HTML</el-dropdown-item
+          >
+        </el-dropdown-menu>
+      </template>
+    </el-dropdown>
+  </div>
+  <div v-if="full" class="line info">
+    <small
+      >{{ lines.length }} 行<span
+        v-if="mode === 'smart' && lines.length > groups.length"
+      >
+        · 折叠 {{ lines.length - groups.length }} 行</span
+      ></small
     >
     <span class="push"></span>
-    <template v-if="full"
-      ><small>{{ lines.length }} 行</small>
-      <template v-if="row.active"
-        >跟随最新 <el-switch v-model="follow" @change="follow && newest()"
-      /></template>
-      <el-button link type="primary" @click="newest"
-        >到底部</el-button
-      ></template
-    >
+    <template v-if="row.active"
+      >跟随最新 <el-switch v-model="follow" @change="follow && newest()"
+    /></template>
+    <el-button link type="primary" @click="newest">到底部</el-button>
   </div>
   <div
     v-show="full"
@@ -161,10 +237,43 @@ onBeforeUnmount(() => {
     <div v-if="!lines.length" class="empty">
       {{ row.active ? "等待终端输出…" : "暂无文本输出" }}
     </div>
-    <div v-for="(line, i) in lines" :key="i" class="output">
-      <time>{{ line.time }}</time
-      ><span>{{ line.text }}</span>
-    </div>
+    <template v-if="mode === 'smart'">
+      <template v-for="group in groups" :key="group.first">
+        <div v-if="group.lines.length === 1" class="output">
+          <time>{{ group.latest.time }}</time><span>{{
+            group.latest.text
+          }}</span>
+        </div>
+        <details
+          v-else
+          :open="expanded.has(group.first)"
+          @toggle="showRefreshes($event, group.first)"
+        >
+          <summary class="output">
+            <time>{{ group.latest.time }}</time>
+            <div class="compact">
+              <span>{{ summary(group) }}</span>
+              <progress
+                v-if="group.progress?.percent !== undefined"
+                max="100"
+                :value="group.progress.percent"
+              ></progress>
+              <b>{{ group.lines.length }} 行</b>
+            </div>
+          </summary>
+          <template v-if="expanded.has(group.first)">
+            <div v-for="(line, i) in group.lines" :key="i" class="output">
+              <time>{{ line.time }}</time><span>{{ line.text }}</span>
+            </div>
+          </template>
+        </details>
+      </template>
+    </template>
+    <template v-else-if="mode === 'raw'">
+      <div v-for="(line, i) in lines" :key="i" class="output">
+        <time>{{ line.time }}</time><span>{{ line.text }}</span>
+      </div>
+    </template>
   </div>
   <div v-show="!full">
     <div ref="box" class="terminal"></div>
@@ -200,7 +309,12 @@ onBeforeUnmount(() => {
     {{
       error ||
       (full
-        ? "每行标注首次输出的本地时间。全屏程序可切换至终端回放。"
+        ? (mode === "smart"
+            ? "点击合并行展开原始刷新记录。"
+            : "每行标注首次输出的本地时间。") +
+          (row.active
+            ? "在线导出截至请求时已采集的内容。"
+            : "全屏程序可切换至终端回放。")
         : "只读回放 · 按终端输出片段计时")
     }}
   </p>
@@ -212,7 +326,7 @@ onBeforeUnmount(() => {
       link
       :type="mark.rc ? 'danger' : 'primary'"
       @click="
-        full = false;
+        mode = 'play';
         seek(mark.pos);
       "
       >{{ duration(mark.pos / 1000) }} · {{ mark.rc }}</el-button
@@ -221,7 +335,90 @@ onBeforeUnmount(() => {
 </template>
 <style scoped>
 .modes {
-  margin-bottom: 14px;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.tabs {
+  display: flex;
+  border-radius: 8px;
+  padding: 3px;
+  background: #eff4f7;
+}
+.tabs button {
+  background: transparent;
+  border: none;
+  padding: 7px 12px;
+  color: #516a7b;
+  font: inherit;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.tabs button[aria-pressed="true"] {
+  color: #106e64;
+  font-weight: 600;
+  background: white;
+  box-shadow: 0 1px 4px #12364920;
+}
+.info {
+  margin-bottom: 8px;
+  gap: 6px;
+  font-size: 13px;
+}
+.compact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  color: #a7eedc;
+  background: #163442;
+  padding: 3px 12px;
+}
+.compact span {
+  padding: 0;
+  flex: 1 1 220px;
+}
+.compact b {
+  font: 12px/20px sans-serif;
+  color: #b2d5e2;
+  background: #22495b;
+  border-radius: 5px;
+  padding: 0 8px;
+  margin-left: auto;
+}
+.compact b::before {
+  content: "▸ ";
+}
+details[open] .compact b::before {
+  content: "▾ ";
+}
+summary {
+  cursor: pointer;
+  list-style: none;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+summary:hover .compact {
+  background: #1b4350;
+}
+progress {
+  height: 8px;
+  width: 90px;
+  accent-color: #64d9c0;
+}
+@media (max-width: 540px) {
+  .tabs button {
+    font-size: 12px;
+    padding: 6px 5px;
+  }
+  .modes .el-button {
+    padding: 7px;
+    font-size: 12px;
+  }
+  .transcript .output {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
 }
 .exit-marks {
   max-height: 120px;
@@ -240,7 +437,7 @@ onBeforeUnmount(() => {
 }
 .output {
   display: grid;
-  grid-template-columns: 86px 1fr;
+  grid-template-columns: 86px minmax(0, 1fr);
   content-visibility: auto;
   contain-intrinsic-size: auto 24px;
 }

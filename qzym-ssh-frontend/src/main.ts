@@ -15,6 +15,9 @@ import {
   ElForm,
   ElFormItem,
   ElDialog,
+  ElDropdown,
+  ElDropdownMenu,
+  ElDropdownItem,
   ElProgress,
   ElConfigProvider,
 } from "element-plus";
@@ -42,6 +45,9 @@ for (const component of [
   ElForm,
   ElFormItem,
   ElDialog,
+  ElDropdown,
+  ElDropdownMenu,
+  ElDropdownItem,
   ElProgress,
 ])
   app.use(component);

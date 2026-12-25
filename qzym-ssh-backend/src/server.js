@@ -8,6 +8,7 @@ import net from "node:net";
 import { Server } from "socket.io";
 import { pathToFileURL } from "node:url";
 import { accounts, directory, logtoName } from "./accounts.js";
+import { exportRecording } from "./export.js";
 
 export function agent(op, data) {
   return new Promise((resolve, reject) => {
@@ -243,6 +244,9 @@ export function build(env, call = agent, path = "/data/main.db") {
       }
     res.json({ ok: true });
   });
+  app.post("/api/export", permit("auditor"), (req, res) =>
+    exportRecording(req, res, call, db, log, valid),
+  );
   app.get("/api/operations", permit("auditor"), (req, res) =>
     res.json(
       db.prepare("SELECT * FROM operations ORDER BY id DESC LIMIT 500").all(),
