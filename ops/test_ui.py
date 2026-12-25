@@ -108,15 +108,33 @@ def route(r):
                 account("ops", 1001, "/usr/bin/zsh"),
                 account("dev-one", 1002, reason="请先回收临时授权", managed=True),
                 account("staging", 1003),
+                dict(account("former", 1004, ""), archived=True),
                 account("daemon", 1, "/usr/sbin/nologin", "系统账号受保护"),
             ]
         )
+        return
+    if name == "reusable":
+        r.fulfill(json=[dict(username="former", uid=1004, archived=True)])
+        return
+    if name == "purgeAccount":
+        assert r.request.post_data_json == dict(
+            username="former", uid=1004, archived=True, confirm="former", purge=True
+        )
+        r.fulfill(json=dict(ok=True))
         return
     if name == "removeAccount":
         assert r.request.post_data_json == dict(username="ops", uid=1001, confirm="ops")
         r.fulfill(json={"ok": True})
         return
     if name == "on":
+        if "reuse" in r.request.post_data_json:
+            assert r.request.post_data_json["reuse"] == dict(
+                username="former", uid=1004, archived=True
+            )
+            r.fulfill(
+                json=dict(credentials=[dict(username="former", password="mock-three")])
+            )
+            return
         assert r.request.post_data_json["usernames"] == ["dev-team", ""]
         r.fulfill(
             json={
@@ -327,6 +345,20 @@ with (
                 page.screenshot(path=f".play/host-{width}.png", full_page=True)
                 page.get_by_role("button", name="全部账号").click(timeout=4000)
                 page.get_by_text("daemon", exact=True).wait_for(timeout=4000)
+                page.get_by_role("button", name="切换排序方向").click()
+                assert (
+                    page.locator(
+                        ".directory .entry:not(.labels) strong"
+                    ).last.inner_text()
+                    == "daemon"
+                )
+                listings.filter(has_text="former").get_by_text(
+                    "彻底清理", exact=True
+                ).click()
+                page.get_by_placeholder("输入 former 确认彻底清理").fill("former")
+                page.get_by_role("button", name="确认彻底清理", exact=True).click()
+                page.get_by_text("已彻底清理 former").wait_for(timeout=4000)
+                page.wait_for_timeout(410)
                 page.get_by_placeholder("搜索用户名、UID 或 Shell").fill("zsh")
                 page.get_by_role("button", name="移除", exact=True).click(timeout=4000)
                 confirm = page.get_by_role("button", name="确认移除", exact=True)
@@ -363,6 +395,18 @@ with (
                     timeout=4000
                 )
                 page.get_by_text("mock-two", exact=True).wait_for(timeout=4000)
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(450)
+                page.get_by_text("新建授权", exact=True).click(timeout=4000)
+                page.locator(".el-dialog:visible .el-select").first.click()
+                page.get_by_role("option", name="former", exact=False).click(
+                    timeout=4000
+                )
+                page.get_by_role("button", name="重新授权", exact=True).click(
+                    timeout=4000
+                )
+                page.get_by_role("button", name="确认重新授权").click(timeout=4000)
+                page.get_by_text("mock-three", exact=True).wait_for(timeout=4000)
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(450)
             if label == "系统设置":

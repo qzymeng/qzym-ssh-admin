@@ -10,6 +10,7 @@ export const catalog = [
       ["root", "断开 root 会话", "disconnect", true],
       ["hostAccounts", "查看主机账号"],
       ["removeAccount", "移除本地主机账号", "hostAccounts", true],
+      ["purgeAccount", "彻底清理账号及文件", "removeAccount", true],
     ],
   ],
   [
@@ -28,6 +29,7 @@ export const catalog = [
       ["on", "创建普通账号", "access", true],
       ["on-admin", "授予 sudo 权限", "access", true],
       ["customName", "自定义用户名", "access", true],
+      ["reuseAccount", "重新授权保留账号", "access", true],
       ["batchGrant", "批量创建账号", "access", true],
       ["extend", "延长授权", "access"],
       ["reset", "重置临时密码", "access", true],
@@ -90,10 +92,12 @@ function validate(input) {
   )
     throw Error("请选择有效的权限");
   if (
-    input.some((k) => k === "batchGrant" || k === "customName") &&
+    input.some((k) =>
+      ["batchGrant", "customName", "reuseAccount"].includes(k),
+    ) &&
     !input.some((k) => k === "on" || k === "on-admin")
   )
-    throw Error("自定义用户名和批量创建需先选择一种账号创建权限");
+    throw Error("重新授权、自定义用户名和批量创建需先选择一种账号创建权限");
   for (const item of permissions) {
     if (
       input.includes(item.key) &&
@@ -128,9 +132,11 @@ export function roleStore(db) {
     db.exec("PRAGMA user_version=4");
   }
   const read = db.prepare("SELECT * FROM roles WHERE id=?");
-  if (db.prepare("PRAGMA user_version").get().user_version < 5) {
+  if (db.prepare("PRAGMA user_version").get().user_version < 6) {
     const previous = JSON.parse(read.get("admin").grants);
-    const added = ["hostAccounts", "removeAccount"];
+    const added = ["reuseAccount", "purgeAccount"];
+    if (db.prepare("PRAGMA user_version").get().user_version < 5)
+      added.push("hostAccounts", "removeAccount");
     // Only migrate an unrestricted built-in administrator. Respect narrowed roles.
     if (
       all.every((key) => added.includes(key) || previous.includes(key)) &&
@@ -140,7 +146,7 @@ export function roleStore(db) {
         "UPDATE roles SET grants=?,revision=revision+1 WHERE id='admin'",
       ).run(JSON.stringify(all));
     }
-    db.exec("PRAGMA user_version=5");
+    db.exec("PRAGMA user_version=6");
   }
   const removeSessions = db.prepare(
     "DELETE FROM sessions WHERE json_extract(body,'$.user') IN (SELECT id FROM members WHERE role=?)",

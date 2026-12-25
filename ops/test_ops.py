@@ -429,6 +429,91 @@ class Agent(unittest.TestCase):
             )
             self.assertNotIn("1016=", agent.FLAG.read_text())
 
+    def test_retained_account_purge(self):
+        name = "former"
+        path = self.root / name
+        path.mkdir()
+        other = self.root / "unrelated"
+        other.write_text("preserve")
+        (path / "link").symlink_to(other)
+        data = dict(username=name, uid=1004, confirm=name, archived=True)
+        access.remember(name, 1004, str(path), True)
+        with (
+            patch.object(access, "account_list", return_value=[]),
+            patch.object(access, "check_absent") as absent,
+            patch.object(access, "idle"),
+            patch.object(access, "HOME_ROOT", self.root),
+            patch.object(access, "MAIL_ROOT", self.root / "mail"),
+            patch.object(access, "CRON_ROOT", self.root / "cron"),
+            patch.object(
+                access, "run", side_effect=AssertionError("no host operations")
+            ),
+        ):
+            for changes in [
+                dict(username="root"),
+                dict(uid=0),
+                dict(confirm="wrong"),
+                dict(archived=False),
+            ]:
+                with self.assertRaises(ValueError):
+                    agent.dispatch("purgeAccount", {**data, **changes})
+            (self.root / "redirect").symlink_to(path)
+            with self.assertRaisesRegex(ValueError, "归属"):
+                access.protected_home("redirect", 1004, str(self.root / "redirect"))
+            with patch.object(access, "protected_home", return_value=path):
+                absent.side_effect = ValueError("UID conflict")
+                with self.assertRaises(ValueError):
+                    agent.dispatch("purgeAccount", data)
+                self.assertTrue(path.exists())
+                absent.side_effect = None
+                agent.dispatch("purgeAccount", data)
+                self.assertFalse(path.exists())
+                self.assertEqual(other.read_text(), "preserve")
+                self.assertEqual(access.inventory(), [])
+
+    def test_reopen_retained(self):
+        import grp
+
+        users, run = self.fake_host()
+        users["former"] = 1004
+        choice = dict(username="former", uid=1004, archived=True)
+        access.remember("former", 1004, "/home/former", True, True)
+        with (
+            patch.object(access, "account_list", return_value=[]),
+            patch.object(access, "protected_home", return_value=self.root),
+            patch.object(access, "idle"),
+            patch.object(access, "check_absent"),
+            patch.object(access, "CRON_ROOT", self.root / "cron"),
+            patch.object(grp, "getgrnam", side_effect=KeyError),
+            patch.object(grp, "getgrgid", side_effect=KeyError),
+        ):
+            self.assertEqual(access.reusable(False), [])
+            self.assertEqual(access.reusable(True), [choice])
+            for args in [dict(), dict(allowReuse=True), dict(allowAdmin=True)]:
+                with self.assertRaises(ValueError):
+                    access.manage("on", dict(reuse=choice, **args))
+            args = dict(allowAdmin=True, allowReuse=True, reuse=choice)
+            issued = access.manage("on", args)
+            self.assertEqual(issued["leases"][0]["uid"], 1004)
+            run.assert_any_call("usermod", "-s", "/bin/bash", "former")
+            self.assertEqual(access.reusable(True), [])
+            access.manage("off", dict(id=issued["leases"][0]["id"]))
+            row = dict(
+                username="former",
+                uid=1004,
+                reason="",
+                managed=False,
+                expired=True,
+                password="locked",
+                home="/home/former",
+            )
+            with patch.object(access, "account_list", return_value=[row]):
+                choice["archived"] = False
+                (self.root / ".ssh").mkdir()
+                (self.root / ".ssh" / "authorized_keys").touch()
+                with self.assertRaisesRegex(ValueError, "公钥"):
+                    access.manage("on", args)
+
     def test_parallel_grants(self):
         from concurrent.futures import ThreadPoolExecutor
 

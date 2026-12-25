@@ -239,6 +239,287 @@ def removed_ids():
     )
 
 
+HOME_ROOT = Path("/home")
+MAIL_ROOT = Path("/var/mail")
+CRON_ROOT = Path("/var/spool/cron/crontabs")
+
+
+def remember(name, uid, home, deleted, admin=False):
+    registry = removed_ids()
+    kept = registry.setdefault("kept", {})
+    old = kept.get(name, {})
+    kept[name] = dict(
+        uid=uid,
+        home=home,
+        deleted=deleted,
+        admin=admin or (old.get("uid") == uid and old.get("admin", False)),
+    )
+    write(ROOT / "removed.json", registry)
+
+
+def import_retained(db):
+    # Older removals only stored separate lists of names and UIDs. Match audit pairs.
+    registry = removed_ids()
+    if "imported" in registry:
+        return
+    if not (ROOT / "grants.json").exists() and not (ROOT / "removed.json").exists():
+        # An audit database restored on a different machine proves no local ownership.
+        registry["imported"] = True
+        write(ROOT / "removed.json", registry)
+        return
+    kept = registry.setdefault("kept", {})
+    for row in db.execute(
+        "SELECT type,user,detail FROM events WHERE type IN ('account','grant') ORDER BY id DESC"
+    ):
+        kind, name, detail = row
+        if (
+            not name
+            or name in kept
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*[$]?", name)
+        ):
+            continue
+        deleted = kind == "account"
+        if deleted:
+            match = re.fullmatch(r"移除本地账号，保留家目录，UID (\d+)", detail)
+            if (
+                not match
+                or name not in registry["names"]
+                or int(match[1]) not in registry["uids"]
+            ):
+                continue
+            uid = int(match[1])
+            admin = True
+        else:
+            try:
+                item = json.loads(detail.split(" ", 1)[1])
+                uid = item["uid"]
+                admin = item["mode"] != "on"
+            except (IndexError, KeyError, ValueError, TypeError):
+                continue
+        if type(uid) == int and 1000 <= uid <= 60000 and uid != 27183:
+            kept[name] = dict(
+                uid=uid, home=str(HOME_ROOT / name), deleted=deleted, admin=admin
+            )
+    registry["imported"] = True
+    write(ROOT / "removed.json", registry)
+
+
+def protected_home(name, uid, home, missing=False):
+    import stat, pwd
+
+    path = HOME_ROOT / name
+    if (
+        not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,62}[$]?", name)
+        or name == "root"
+        or type(uid) != int
+        or not 1000 <= uid <= 60000
+        or uid == 27183
+        or str(path) != home
+        or HOME_ROOT.resolve() != HOME_ROOT
+    ):
+        raise ValueError("仅支持独立的 /home/用户名 目录")
+    parent = HOME_ROOT.stat()
+    if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+        raise ValueError("家目录上级权限不安全")
+    if missing and not os.path.lexists(path):
+        return None
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise ValueError("原家目录不存在，不能恢复原账号") from None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise ValueError("家目录类型或归属异常")
+    for user in pwd.getpwall():
+        if (
+            user.pw_name != name
+            and user.pw_dir
+            and (Path(user.pw_dir) == path or path in Path(user.pw_dir).parents)
+        ):
+            raise ValueError("其他账号正在共用此目录")
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount = Path(line.split()[4])
+        if mount == path or path in mount.parents:
+            raise ValueError("家目录包含挂载点，请先在主机核实")
+    return path
+
+
+def check_absent(name, uid):
+    import pwd
+
+    for lookup, value in ((pwd.getpwnam, name), (pwd.getpwuid, uid)):
+        try:
+            lookup(value)
+        except KeyError:
+            continue
+        raise ValueError("用户名或 UID 已被占用")
+    if name in local_users() or uid in local_users().values():
+        raise ValueError("本地账号身份冲突")
+
+
+def idle(name, uid):
+    if any(s["user"] == name for s in sessions()):
+        raise ValueError("账号仍有在线 SSH 会话，请先断开")
+    processes = run("ps", "-e", "-o", "ruid=,euid=")
+    if not processes or str(uid) in processes.split():
+        raise ValueError("账号仍有进程或无法确认状态，请先在主机核实")
+
+
+def inventory():
+    rows = [dict(row) for row in account_list()]
+    active = {item["username"] for item in read_state()["items"]}
+    known = {r["username"]: r for r in rows}
+    for name, info in removed_ids().get("kept", {}).items():
+        uid = info["uid"]
+        row = known.get(name)
+        if info["deleted"]:
+            if row or name in active:
+                continue
+            conflict = any(r["uid"] == uid for r in rows)
+            rows.append(
+                dict(
+                    username=name,
+                    uid=uid,
+                    home=info["home"],
+                    local=True,
+                    managed=False,
+                    shell="",
+                    interactive=False,
+                    expired=True,
+                    password="unknown",
+                    archived=True,
+                    reason="UID 已被占用" if conflict else "",
+                )
+            )
+        elif (
+            row
+            and row["uid"] == uid
+            and not row["managed"]
+            and row["expired"]
+            and row["password"] == "locked"
+        ):
+            row["retired"] = True
+    return rows
+
+
+def reusable(allow_admin):
+    kept = removed_ids().get("kept", {})
+    result = []
+    for row in inventory():
+        name = row["username"]
+        if (
+            row["reason"]
+            or not (row.get("archived") or row.get("retired"))
+            or (kept[name]["admin"] and not allow_admin)
+            or row["home"] != str(HOME_ROOT / name)
+            or not re.fullmatch("[a-z][a-z0-9_-]{0,30}", name)
+        ):
+            continue
+        result.append(
+            dict(username=name, uid=row["uid"], archived=bool(row.get("archived")))
+        )
+    return result
+
+
+def reopen(data):
+    import grp
+
+    choice = data.get("reuse")
+    if (
+        not isinstance(choice, dict)
+        or type(choice.get("uid")) is not int
+        or type(choice.get("archived")) is not bool
+        or data.get("allowReuse") is not True
+        or choice not in reusable(data.get("allowAdmin") is True)
+    ):
+        raise ValueError("账号状态已变化或没有重新授权权限")
+    name, uid = choice["username"], choice["uid"]
+    path = protected_home(name, uid, str(HOME_ROOT / name))
+    idle(name, uid)
+    if any(
+        os.path.lexists(path / x)
+        for x in (
+            ".ssh/authorized_keys",
+            ".ssh/authorized_keys2",
+            ".config/systemd/user",
+        )
+    ) or os.path.lexists(CRON_ROOT / name):
+        raise ValueError("存在旧公钥、用户服务或定时任务，请先在主机核实并处理")
+    if choice["archived"]:
+        check_absent(name, uid)
+        for lookup, key in ((grp.getgrnam, name), (grp.getgrgid, uid)):
+            try:
+                lookup(key)
+            except KeyError:
+                continue
+            raise ValueError("原用户组名称或编号已被占用")
+        run(
+            "useradd",
+            "-M",
+            "-U",
+            "-u",
+            str(uid),
+            "-K",
+            f"GID_MIN={uid}",
+            "-K",
+            f"GID_MAX={uid}",
+            "-d",
+            str(path),
+            "-s",
+            "/usr/sbin/nologin",
+            "-e",
+            "1970-01-02",
+            name,
+        )
+    account(name, uid)
+    remember(name, uid, str(path), False)
+    return name, uid
+
+
+def purge_account(data):
+    import shutil, stat
+
+    name, uid = data.get("username"), data.get("uid")
+    if type(uid) != int or not isinstance(name, str) or data.get("confirm") != name:
+        raise ValueError("请确认用户名和 UID")
+    row = next(
+        (r for r in inventory() if r["username"] == name and r["uid"] == uid), None
+    )
+    if (
+        not row
+        or row["reason"]
+        or bool(row.get("archived")) is not data.get("archived")
+    ):
+        raise ValueError("账号受保护或状态已变化，请刷新")
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("主机不支持安全目录清理")
+    # Check ownership before deleting the account so a known conflict cannot
+    # leave a partially removed account.
+    protected_home(name, uid, row["home"], True)
+    for parent in (MAIL_ROOT, CRON_ROOT):
+        file = parent / name
+        if os.path.lexists(file):
+            info = file.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+                raise ValueError("邮件或定时任务归属异常，已拒绝清理")
+    if not row.get("archived"):
+        remove_account(data)
+    check_absent(name, uid)
+    idle(name, uid)
+    path = protected_home(name, uid, row["home"], True)
+    for parent in (MAIL_ROOT, CRON_ROOT):
+        file = parent / name
+        if os.path.lexists(file):
+            info = file.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+                raise ValueError("邮件或定时任务归属异常，已保留待核实")
+            file.unlink()
+    if path:
+        shutil.rmtree(path)
+    registry = removed_ids()
+    registry.get("kept", {}).pop(name, None)
+    write(ROOT / "removed.json", registry)
+
+
 def remove_account(data):
     """Caller holds the same lock as grant creation, expiry and policy updates."""
     import pwd, grp
@@ -253,11 +534,7 @@ def remove_account(data):
         raise ValueError("账号身份已变化，请刷新后重试")
     if row["reason"]:
         raise ValueError(row["reason"])
-    if any(s["user"] == name for s in sessions()):
-        raise ValueError("账号仍有在线 SSH 会话，请先断开")
-    processes = run("ps", "-e", "-o", "ruid=,euid=")
-    if not processes or str(uid) in processes.split():
-        raise ValueError("账号仍有进程或无法确认状态，请先在主机核实")
+    idle(name, uid)
     user = pwd.getpwnam(name)
     if (
         uid == 0
@@ -281,7 +558,14 @@ def remove_account(data):
     except KeyError:
         pass
     write(ROOT / "removed.json", reserved)
-    run("userdel", "--", name)
+    prior = reserved.get("kept", {}).get(name)
+    remember(name, uid, row["home"], True, not prior or prior["uid"] != uid)
+    try:
+        run("userdel", "--", name)
+    except Exception:
+        if local_users().get(name) == uid:
+            write(ROOT / "removed.json", reserved)
+        raise
 
 
 def grant_id_options():
@@ -434,6 +718,7 @@ def revoke(state, item):
         run("usermod", "-s", "/usr/sbin/nologin", name)
     else:
         write(LEASE, {})
+    remember(name, item["uid"], "/home/" + name, False, item.get("mode") != "on")
     state["items"].remove(item)
     save(state)
 
@@ -506,12 +791,18 @@ def issue(op, data, state, minutes):
         raise ValueError("请确认 sudo 授权权限")
     if len(state["items"]) + len(requested) > 50:
         raise ValueError("同时托管的临时账号不能超过 50 个")
-    names = names_for(state, requested)
+    reuse = data.get("reuse") is not None
+    if reuse and requested != [""]:
+        raise ValueError("重新授权请单独操作")
+    names = [""] if reuse else names_for(state, requested)
     created = []
     credentials = []
     try:
         for name in names:
-            uid = provision(name)
+            if reuse:
+                name, uid = reopen(data)
+            else:
+                uid = provision(name)
             item = dict(
                 id=secrets.token_hex(16),
                 username=name,
@@ -529,6 +820,8 @@ def issue(op, data, state, minutes):
         for item in created:
             name = item["username"]
             account(name, item["uid"])
+            if reuse:
+                run("usermod", "-s", "/bin/bash", name)
             if op == "on-admin":
                 run("usermod", "-aG", "sudo", name)
             item.update(start=start, until=start + minutes * 60)

@@ -9,7 +9,10 @@ from access import (
     disconnect,
     expire,
     inspect_account,
-    account_list,
+    inventory,
+    reusable,
+    purge_account,
+    import_retained,
     remove_account,
     locked,
 )
@@ -41,6 +44,8 @@ def initialize():
         CREATE TABLE IF NOT EXISTS recording_info (rec TEXT PRIMARY KEY, ip TEXT, tty TEXT);
         CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY,value TEXT);
         """)
+        with locked():
+            import_retained(db)
         publish_policy(policy(db))
 
 
@@ -402,10 +407,16 @@ def dispatch(op, d):
             ]
         if op == "hostAccounts":
             with locked():
-                return account_list()
-        if op == "removeAccount":
+                return inventory()
+        if op == "reusable":
             with locked():
-                remove_account(d)
+                return reusable(d.get("allowAdmin") is True)
+        if op in ("removeAccount", "purgeAccount"):
+            with locked():
+                if op == "purgeAccount":
+                    purge_account(d)
+                else:
+                    remove_account(d)
                 p = policy(db)
                 if p["overrides"].pop(d["username"], None) is not None:
                     db.execute(
@@ -419,7 +430,12 @@ def dispatch(op, d):
                     int(time.time()),
                     "account",
                     d["username"],
-                    "移除本地账号，保留家目录，UID " + str(d["uid"]),
+                    (
+                        "彻底清理账号，UID "
+                        if op == "purgeAccount"
+                        else "移除本地账号，保留家目录，UID "
+                    )
+                    + str(d["uid"]),
                 )
                 return {"ok": True}
         if op == "policy":

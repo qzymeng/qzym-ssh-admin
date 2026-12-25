@@ -73,7 +73,7 @@ async function switchRole(r?: Role, copy?: Role) {
 function locked(key: string) {
   return (
     !props.editable ||
-    (["customName", "batchGrant"].includes(key) &&
+    (["customName", "batchGrant", "reuseAccount"].includes(key) &&
       !selected.value.some((k) => k === "on" || k === "on-admin")) ||
     saving.value ||
     (id.value === props.own && ["manage", "assign", "members"].includes(key))
@@ -89,7 +89,7 @@ function toggle(p: Permission, on: boolean) {
     selected.value = selected.value.filter((k) => k !== p.key);
     if (!selected.value.some((k) => k === "on" || k === "on-admin"))
       selected.value = selected.value.filter(
-        (k) => k !== "customName" && k !== "batchGrant",
+        (k) => !["customName", "batchGrant", "reuseAccount"].includes(k),
       );
     for (const child of items.value.filter((x) => x.requires === p.key))
       toggle(child, false);
@@ -268,8 +268,9 @@ onMounted(load);
           >
         </h4>
         <p v-if="g.title === '临时授权'">
-          先选择创建普通账号或授予 sudo 权限，再配置用户名和批量创建。管理 sudo
-          账号还需勾选「授予 sudo 权限」。
+          先选择创建普通账号或授予 sudo
+          权限，再配置重新授权、用户名和批量创建。管理 sudo 账号还需勾选「授予
+          sudo 权限」。
         </p>
         <div class="checks">
           <label

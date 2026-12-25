@@ -93,6 +93,15 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
           health: { ssh: "active" },
         };
       if (op === "hostAccounts") return [{ username: "demo", uid: 1002 }];
+      if (op === "purgeAccount") {
+        assert.deepEqual(data, {
+          username: "demo",
+          uid: 1002,
+          confirm: "demo",
+          archived: true,
+        });
+        return { ok: true };
+      }
       if (op === "removeAccount") {
         assert.deepEqual(data, {
           username: "demo",
@@ -229,6 +238,24 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   );
   assert.equal(calls, prior);
   assert.equal((await post("removeAccount", removal)).status, 200);
+  assert.equal((await post("purgeAccount", removal)).status, 400);
+  assert.equal(
+    (await post("purgeAccount", { ...removal, purge: true, archived: true }))
+      .status,
+    200,
+  );
+  assert.equal(
+    (
+      await post("purgeAccount", {
+        username: "root",
+        uid: 0,
+        confirm: "root",
+        purge: true,
+        archived: false,
+      })
+    ).status,
+    403,
+  );
   assert.ok(
     (await (await request("operations")).json()).some(
       (r) =>
@@ -386,6 +413,21 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   );
   assert.equal((await request("hostAccounts")).status, 200);
   const before = calls;
+  assert.equal(
+    (await post("purgeAccount", { ...removal, purge: true, archived: false }))
+      .status,
+    403,
+  );
+  assert.equal((await request("reusable")).status, 403);
+  assert.equal(
+    (
+      await post("on", {
+        reuse: { username: "root", uid: 0, archived: false },
+        allowReuse: true,
+      })
+    ).status,
+    403,
+  );
   assert.equal((await post("removeAccount", removal)).status, 403);
   assert.equal(
     (await post("on", { usernames: ["", ""], allowBatch: true })).status,

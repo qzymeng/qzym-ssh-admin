@@ -317,42 +317,63 @@ export function build(env, call = agent, path = "/data/main.db") {
     if (!can(req.session, "hostAccounts")) return res.sendStatus(403);
     res.json(rows);
   });
-  app.post("/api/removeAccount", permit("removeAccount"), async (req, res) => {
-    if (!can(req.session, "hostAccounts")) return res.sendStatus(403);
-    const { username, uid, confirm } = req.body ?? {};
-    if (
-      typeof username !== "string" ||
-      !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,62}[$]?$/.test(username) ||
-      !Number.isSafeInteger(uid) ||
-      confirm !== username
-    )
-      throw Error("请准确输入要移除的主机用户名");
-    if (username === "root" || uid < 1000 || uid > 60000 || uid === 27183)
-      return res
-        .status(403)
-        .json({ error: "不能移除 root 或受保护的系统账号" });
-    const { lastInsertRowid } = log.run(
-      req.session.user,
-      "removeAccount",
-      JSON.stringify({ username, uid }),
-      "待核实",
-    );
-    try {
-      const result = await call("removeAccount", { username, uid, confirm });
-      db.prepare("UPDATE operations SET result=? WHERE id=?").run(
-        "成功",
-        lastInsertRowid,
-      );
-      io.emit("changed");
-      res.json(result);
-    } catch (e) {
-      db.prepare("UPDATE operations SET result=? WHERE id=?").run(
-        "失败或未确认",
-        lastInsertRowid,
-      );
-      throw e;
-    }
+  app.get("/api/reusable", permit("reuseAccount"), async (req, res) => {
+    const rows = await call("reusable", {
+      allowAdmin: can(req.session, "on-admin"),
+    });
+    if (!can(req.session, "reuseAccount")) return res.sendStatus(403);
+    res.json(rows);
   });
+  for (const action of ["removeAccount", "purgeAccount"])
+    app.post("/api/" + action, permit(action), async (req, res) => {
+      const purge = action === "purgeAccount";
+      if (
+        purge &&
+        (!can(req.session, "removeAccount") ||
+          typeof req.body?.archived !== "boolean" ||
+          req.body?.purge !== true)
+      )
+        return res.status(400).json({ error: "请确认彻底清理" });
+      if (!can(req.session, "hostAccounts")) return res.sendStatus(403);
+      const { username, uid, confirm } = req.body ?? {};
+      if (
+        typeof username !== "string" ||
+        !/^[a-zA-Z_][a-zA-Z0-9_.-]{0,62}[$]?$/.test(username) ||
+        !Number.isSafeInteger(uid) ||
+        confirm !== username
+      )
+        throw Error("请准确输入要移除的主机用户名");
+      if (username === "root" || uid < 1000 || uid > 60000 || uid === 27183)
+        return res
+          .status(403)
+          .json({ error: "不能移除 root 或受保护的系统账号" });
+      const { lastInsertRowid } = log.run(
+        req.session.user,
+        action,
+        JSON.stringify({ username, uid }),
+        "待核实",
+      );
+      try {
+        const result = await call(action, {
+          username,
+          uid,
+          confirm,
+          ...(purge ? { archived: req.body.archived } : {}),
+        });
+        db.prepare("UPDATE operations SET result=? WHERE id=?").run(
+          "成功",
+          lastInsertRowid,
+        );
+        io.emit("changed");
+        res.json(result);
+      } catch (e) {
+        db.prepare("UPDATE operations SET result=? WHERE id=?").run(
+          "失败或未确认",
+          lastInsertRowid,
+        );
+        throw e;
+      }
+    });
   const grantId = /^[a-f0-9]{32}$/;
   app.get("/api/inspect", permit("access"), async (req, res) => {
     const id = req.query.id;
@@ -392,6 +413,20 @@ export function build(env, call = agent, path = "/data/main.db") {
         } = payload;
         const allowAdmin = can(req.session, "on-admin");
         if (create) {
+          const reuse = payload.reuse;
+          if (reuse != null) {
+            if (!can(req.session, "reuseAccount"))
+              return res.status(403).json({ error: "没有重新授权权限" });
+            if (
+              !Array.isArray(usernames) ||
+              usernames.length !== 1 ||
+              usernames[0] !== "" ||
+              typeof reuse.username !== "string" ||
+              !Number.isInteger(reuse.uid) ||
+              typeof reuse.archived !== "boolean"
+            )
+              throw Error("保留账号参数无效");
+          }
           const allowBatch = can(req.session, "batchGrant");
           const allowCustom = can(req.session, "customName");
           if (
@@ -421,6 +456,16 @@ export function build(env, call = agent, path = "/data/main.db") {
             allowAdmin,
             allowCustom,
             allowBatch,
+            ...(reuse != null
+              ? {
+                  allowReuse: true,
+                  reuse: {
+                    username: reuse.username,
+                    uid: reuse.uid,
+                    archived: reuse.archived,
+                  },
+                }
+              : {}),
           };
         } else {
           if (typeof id !== "string" || !grantId.test(id))

@@ -61,6 +61,8 @@ test("migrate existing members, edit roles, reject unsafe changes and revoke aff
     ["access", "customName"],
     ["access", "batchGrant"],
     ["removeAccount"],
+    ["hostAccounts", "purgeAccount"],
+    ["access", "reuseAccount"],
     ["export"],
     ["manage"],
     ["sessions", "root"],
@@ -123,9 +125,15 @@ test("host account rights migrate once and only to a full administrator", () => 
   const list = accounts(db, new Set(["owner"]));
   const full = list.current("owner").permissions;
   const previous = full.filter(
-    (k) => !["hostAccounts", "removeAccount"].includes(k),
+    (k) =>
+      ![
+        "hostAccounts",
+        "removeAccount",
+        "reuseAccount",
+        "purgeAccount",
+      ].includes(k),
   );
-  assert.equal(previous.length, full.length - 2);
+  assert.equal(previous.length, full.length - 4);
   const update = db.prepare("UPDATE roles SET grants=? WHERE id=?");
   update.run(JSON.stringify(previous), "admin");
   update.run(JSON.stringify(previous), "operator");

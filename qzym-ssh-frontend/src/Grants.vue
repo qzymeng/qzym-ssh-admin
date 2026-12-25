@@ -38,13 +38,24 @@ const busy = ref(false),
   admin = ref(false);
 const details = ref<any>(),
   credentials = ref<{ username: string; password: string }[]>([]);
-function open() {
+type Choice = { username: string; uid: number; archived: boolean };
+const options = ref<Choice[]>([]),
+  reuse = ref<Choice>();
+async function open() {
+  options.value = [];
+  reuse.value = undefined;
   names.value = [];
   count.value = 1;
   minutes.value = 60;
   note.value = "";
   admin.value = !can("on");
   creating.value = true;
+  if (can("reuseAccount"))
+    try {
+      options.value = await api("reusable");
+    } catch (e: any) {
+      ElMessage.error(e.message);
+    }
 }
 const inputs = computed(() =>
   Array.from(
@@ -53,6 +64,7 @@ const inputs = computed(() =>
   ),
 );
 const invalid = computed(() => {
+  if (reuse.value) return "";
   const named = inputs.value.filter(Boolean);
   if (named.some((x) => !/^[a-z][a-z0-9_-]{0,30}$/.test(x)))
     return "以小写字母开头，仅限小写字母、数字、短横线和下划线";
@@ -81,7 +93,25 @@ async function run(op: string, row?: Grant) {
     }
     const payload: any = row
       ? { id: row.id }
-      : { usernames: inputs.value, minutes: minutes.value, note: note.value };
+      : {
+          ...(reuse.value
+            ? { reuse: reuse.value }
+            : { usernames: inputs.value }),
+          minutes: minutes.value,
+          note: note.value,
+        };
+    if (!row && reuse.value)
+      await ElMessageBox.confirm(
+        "将保留 " +
+          reuse.value.username +
+          " 的原有文件并重置密码。旧配置可能仍然生效，只能交给原使用者。",
+        "重新授权",
+        {
+          type: "warning",
+          confirmButtonText: "确认重新授权",
+          cancelButtonText: "取消",
+        },
+      );
     if (op === "extend") {
       const { value } = await ElMessageBox.prompt(
         "延长 " + row!.username + " 的授权，剩余总时长最多 7 天。",
@@ -156,7 +186,9 @@ function active(row: Grant) {
         >新建授权</el-button
       >
     </div>
-    <p>每个账号独立计时，到期自动停用。回收后保留家目录，用户名不再复用。</p>
+    <p>
+      每个账号独立计时，到期自动停用。回收后保留家目录，可选择原账号重新授权。
+    </p>
     <el-input
       v-if="rows.length"
       :prefix-icon="Search"
@@ -239,6 +271,31 @@ function active(row: Grant) {
     :close-on-press-escape="!busy"
   >
     <el-form label-position="top" :disabled="busy">
+      <el-form-item v-if="can('reuseAccount')" label="账号来源">
+        <el-select
+          v-model="reuse"
+          clearable
+          filterable
+          value-key="username"
+          placeholder="新建账号，或选择保留账号重新授权"
+          no-data-text="暂无可重新授权的账号"
+          @change="
+            count = 1;
+            names = [];
+          "
+        >
+          <el-option
+            v-for="item in options"
+            :key="item.username"
+            :value="item"
+            :label="
+              item.username +
+              ' · ' +
+              (item.archived ? '已移除 · 保留数据' : '已回收')
+            "
+          />
+        </el-select>
+      </el-form-item>
       <div class="line">
         <el-form-item label="权限类型"
           ><el-select v-model="admin" style="width: 140px">
@@ -257,7 +314,7 @@ function active(row: Grant) {
             :precision="0"
             style="width: 145px"
         /></el-form-item>
-        <el-form-item v-if="can('batchGrant')" label="账号数量"
+        <el-form-item v-if="!reuse && can('batchGrant')" label="账号数量"
           ><el-input-number
             v-model="count"
             :min="1"
@@ -267,7 +324,7 @@ function active(row: Grant) {
             style="width: 128px"
         /></el-form-item>
       </div>
-      <el-form-item v-if="can('customName')" label="用户名（选填）">
+      <el-form-item v-if="!reuse && can('customName')" label="用户名（选填）">
         <div class="names">
           <el-input
             v-for="(_, i) in inputs"
@@ -279,7 +336,9 @@ function active(row: Grant) {
           />
         </div>
       </el-form-item>
-      <small :class="{ invalid }">{{
+      <small v-if="reuse"
+        >沿用原 UID 和家目录，仅限原使用者。清空选择可新建账号。</small
+      ><small v-else :class="{ invalid }">{{
         invalid || "自动编号从 " + account.next + " 起，跳过占用名称。"
       }}</small>
       <el-form-item label="授权用途" style="margin-top: 16px"
@@ -302,7 +361,9 @@ function active(row: Grant) {
         :loading="busy"
         :disabled="!!invalid || !minutes || !count"
         @click="run(admin ? 'on-admin' : 'on')"
-        >创建 {{ inputs.length }} 个账号</el-button
+        >{{
+          reuse ? "重新授权" : "创建 " + inputs.length + " 个账号"
+        }}</el-button
       >
     </template></el-dialog
   >

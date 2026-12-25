@@ -161,6 +161,7 @@ const actions: Record<string, string> = {
   extend: "延长授权",
   reset: "重置密码",
   removeAccount: "移除主机账号",
+  purgeAccount: "彻底清理账号",
   disconnect: "断开会话",
   clean: "清理数据",
   policy: "调整策略",
@@ -633,6 +634,7 @@ function bytes(n: number) {
             v-if="page === 3 && can('hostAccounts')"
             ref="hostAccounts"
             :editable="can('removeAccount')"
+            :purgeable="can('purgeAccount')"
             :grants="can('access')"
             :settings="can('settings')"
             @removed="removedAccount"
