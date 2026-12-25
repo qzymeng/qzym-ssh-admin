@@ -15,7 +15,6 @@ import {
   Lock,
   Clock,
   User,
-  Switch,
   TopRight,
 } from "@element-plus/icons-vue";
 import Members from "./Members.vue";
@@ -210,17 +209,16 @@ onMounted(async () => {
   }
   ready.value = true;
 });
-async function logout(mode: "local" | "shared" | "switch") {
+async function logout(mode: "local" | "shared") {
   if (leaving.value) return;
   leaving.value = true;
   try {
     await api("logout", {});
     expired();
-    // The host-only qzym_session must be cleared by a top-level visit to qzym.top.
+    // Navigate to the bridge so the browser can follow its Logto logout redirects.
     const destinations = {
       local: "/?auth=logout",
-      shared: "https://qzym.top/auth/logout",
-      switch: "/auth/login?switch=1",
+      shared: "https://zhou.qzym.top/auth/logout",
     };
     location.replace(destinations[mode]);
   } catch (e: any) {
@@ -331,7 +329,7 @@ async function copy() {
                 : "使用统一身份验证后管理服务器会话和审计记录。")
         }}
       </p>
-      <a :href="auth ? '/auth/login?switch=1' : '/auth/login'" v-if="ready"
+      <a :href="auth ? '/auth/login?reauth=1' : '/auth/login'" v-if="ready"
         ><el-button size="large" type="primary" :icon="Lock"
           >通过 Logto 登录</el-button
         ></a
@@ -378,13 +376,6 @@ async function copy() {
             ><TopRight
           /></el-icon>
         </a>
-        <button
-          class="profile"
-          title="仅切换 SSH 管理中心的用户"
-          @click="logout('switch')"
-        >
-          <el-icon><Switch /></el-icon>切换用户
-        </button>
         <button
           class="profile"
           @click="
@@ -823,7 +814,7 @@ async function copy() {
       </div>
     </main>
     <el-dialog title="退出登录" width="min(92%,440px)" v-model="exitDialog">
-      <p>统一退出会同时结束当前浏览器在主站和共用主站登录的项目中的会话。</p>
+      <p>统一退出会结束本站和当前浏览器的共享登录会话。独立登录的其他项目不受影响。</p>
       <template #footer>
         <el-button :disabled="leaving" @click="logout('local')"
           >仅退出本站</el-button

@@ -7,9 +7,71 @@
   --el-color-primary-light-9: #e6f6f3;
   --el-color-primary-light-3: #36998d;
   --el-border-radius-base: 7px;
+  --scroll-thumb: #708da37a;
+  --scroll-hover: #397f80;
 }
 * {
   box-sizing: border-box;
+}
+aside,
+pre,
+.terminal,
+.transcript {
+  --scroll-thumb: #a1c4d56b;
+  --scroll-hover: #80d6c7;
+}
+/* Reserve space only on native scrollers. Element Plus uses overlay bars. */
+html,
+aside,
+pre,
+.terminal,
+.transcript,
+.exit-marks,
+.overrides .users,
+.el-overlay-dialog,
+.el-message-box__wrapper {
+  scrollbar-gutter: stable;
+}
+@supports (scrollbar-gutter: stable) {
+  /* Element Plus also subtracts a scrollbar width when locking the body. */
+  body.el-popup-parent--hidden {
+    width: auto !important;
+  }
+}
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb) padding-box;
+  border: 2px solid transparent;
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background-color: var(--scroll-hover);
+  border-width: 1px;
+}
+.el-scrollbar {
+  --el-scrollbar-bg-color: var(--scroll-thumb);
+  --el-scrollbar-hover-bg-color: var(--scroll-hover);
+  --el-scrollbar-opacity: 1;
+  --el-scrollbar-hover-opacity: 1;
+}
+.el-scrollbar__bar .el-scrollbar__thumb {
+  border: 1px solid transparent;
+  background-clip: padding-box;
+  border-radius: 99px;
 }
 aside {
   position: fixed;
@@ -259,7 +321,7 @@ pre {
 }
 .terminal {
   background: #112333;
-  overflow: auto;
+  overflow-x: scroll;
   padding: 10px;
 }
 .login {

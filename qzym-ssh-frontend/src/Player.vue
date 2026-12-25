@@ -204,7 +204,7 @@ onBeforeUnmount(() => {
         : "只读回放 · 按终端输出片段计时")
     }}
   </p>
-  <div v-if="exits.length" style="max-height: 120px; overflow: auto">
+  <div v-if="exits.length" class="exit-marks">
     Bash 返回状态
     <el-button
       v-for="(mark, i) in exits"
@@ -222,6 +222,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .modes {
   margin-bottom: 14px;
+}
+.exit-marks {
+  max-height: 120px;
+  overflow: auto;
 }
 .transcript {
   background: #112333;

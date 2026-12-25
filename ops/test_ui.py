@@ -96,7 +96,9 @@ with (
     sync_playwright() as p,
 ):
     Thread(target=srv.serve_forever, daemon=True).start()
-    browser = p.chromium.launch(channel="chrome", headless=True)
+    browser = p.chromium.launch(
+        channel="chrome", headless=True, ignore_default_args=["--hide-scrollbars"]
+    )
     for width in (1366, 390):
         page = browser.new_page(viewport={"width": width, "height": 880})
         errors = []
@@ -107,6 +109,28 @@ with (
         page.locator("canvas").first.wait_for(timeout=6000)
         page.wait_for_timeout(450)
         page.screenshot(path=".play/ui-" + str(width) + ".png", full_page=True)
+        if width == 1366:
+
+            def layout():
+                return page.evaluate("""() => {
+                    const root = document.documentElement, side = document.querySelector('aside')
+                    return {
+                        widths: ['main', 'nav', '.body', '.stats'].map(selector => {
+                            const rect = document.querySelector(selector).getBoundingClientRect()
+                            return [rect.left, rect.width]
+                        }),
+                        overflow: [root, side].map(el => el.scrollHeight > el.clientHeight)
+                    }
+                }""")
+
+            page.set_viewport_size({"width": width, "height": 1400})
+            tall = layout()
+            page.set_viewport_size({"width": width, "height": 620})
+            short = layout()
+            assert tall["overflow"] == [False, False], tall
+            assert short["overflow"] == [True, True], short
+            assert tall["widths"] == short["widths"], (tall, short)
+            page.set_viewport_size({"width": width, "height": 880})
         page.locator(".controls .el-select").first.click()
         page.get_by_role("option", name="近 7 天", exact=True).click(timeout=4000)
         page.locator(".controls .el-select").last.click()
@@ -122,9 +146,12 @@ with (
         link = page.get_by_role("link", name="账号与安全")
         assert link.get_attribute("href") == "https://auth.qzym.top/account/security"
         assert link.get_attribute("target") == "_blank"
+        assert page.get_by_text("切换用户", exact=True).count() == 0
         assert "fixture" not in page.locator("footer").inner_text()
+        main_width = page.locator("main").evaluate("el => el.clientWidth")
         page.get_by_text("测试用户", exact=True).click()
         page.get_by_placeholder("留空使用 Logto 昵称").fill("管理员甲")
+        assert page.locator("main").evaluate("el => el.clientWidth") == main_width
         page.get_by_text("保存昵称").click()
         page.wait_for_timeout(450)
         if width < 780:
@@ -168,12 +195,12 @@ with (
         if width < 780:
             page.locator(".mobile").click()
         page.route(
-            "https://qzym.top/**", lambda route: route.fulfill(body="mock logout")
+            "https://**/auth/logout", lambda route: route.fulfill(body="mock logout")
         )
         page.locator("footer").get_by_text("退出登录").click()
         if width == 1366:
             page.get_by_text("统一退出", exact=True).click()
-            page.wait_for_url("https://qzym.top/auth/logout", timeout=5000)
+            page.wait_for_url("https://zhou.qzym.top/auth/logout", timeout=5000)
         else:
             page.get_by_text("仅退出本站", exact=True).click()
             page.wait_for_url("**/?auth=logout", timeout=5000)

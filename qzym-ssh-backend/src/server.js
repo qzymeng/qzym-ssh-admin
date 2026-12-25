@@ -132,7 +132,7 @@ export function build(env, call = agent, path = "/data/main.db") {
       oidc.buildAuthorizationUrl(p, {
         redirect_uri: callback,
         scope: "openid profile",
-        ...(req.query.switch === "1" ? { prompt: "login" } : {}),
+        ...(req.query.reauth === "1" ? { prompt: "login" } : {}),
         state,
         nonce,
         code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
