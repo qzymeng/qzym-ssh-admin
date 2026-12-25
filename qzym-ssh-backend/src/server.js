@@ -1,0 +1,263 @@
+import express from "express";
+import session from "express-session";
+import helmet from "helmet";
+import * as oidc from "openid-client";
+import { DatabaseSync } from "node:sqlite";
+import { createServer } from "node:http";
+import net from "node:net";
+import { Server } from "socket.io";
+import { pathToFileURL } from "node:url";
+
+export function agent(op, data) {
+  return new Promise((resolve, reject) => {
+    const client = net.connect("/ipc/agent.sock");
+    let raw = "";
+    client.setEncoding("utf8");
+    client.on("connect", () =>
+      client.write(JSON.stringify({ op, data }) + "\n"),
+    );
+    client.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 8 * 1024 * 1024)
+        client.destroy(new Error("response too large"));
+    });
+    client.setTimeout(45000, () => client.destroy(new Error("timeout")));
+    client.on("error", () =>
+      reject(new Error("主机服务连接失败，请检查 Agent")),
+    );
+    client.on("end", () => {
+      try {
+        const msg = JSON.parse(raw);
+        if (msg.error) reject(new Error(msg.error));
+        else resolve(msg.data);
+      } catch {
+        reject(new Error("Agent 响应不完整"));
+      }
+    });
+  });
+}
+
+export function build(env, call = agent, path = "/data/main.db") {
+  const { ORIGIN, CLIENT_ID, CLIENT_SECRET, ISSUER, ADMINS, SESSION_SECRET } =
+    env;
+  if (
+    ![CLIENT_ID, CLIENT_SECRET, ADMINS, SESSION_SECRET].every(Boolean) ||
+    SESSION_SECRET.length < 32 ||
+    new URL(ORIGIN).origin !== ORIGIN ||
+    !ORIGIN.startsWith("https://") ||
+    !ISSUER.startsWith("https://")
+  )
+    throw Error("配置缺失");
+  const allowed = new Set(
+    ADMINS.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  const db = new DatabaseSync(path);
+  db.exec(
+    "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, action TEXT, detail TEXT, result TEXT); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, expires INTEGER, body TEXT); PRAGMA user_version=1;",
+  );
+  const log = db.prepare(
+    "INSERT INTO operations(ts,actor,action,detail,result) VALUES(unixepoch(),?,?,?,?)",
+  );
+  class Store extends session.Store {
+    get(id, cb) {
+      const entry = db
+        .prepare("SELECT body FROM sessions WHERE id=? AND expires>unixepoch()")
+        .get(id);
+      cb(null, entry ? JSON.parse(entry.body) : null);
+    }
+    set(id, s, cb) {
+      db.prepare("INSERT OR REPLACE INTO sessions VALUES(?,?,?)").run(
+        id,
+        Math.floor(Date.parse(s.cookie.expires) / 1000),
+        JSON.stringify(s),
+      );
+      cb?.();
+    }
+    destroy(id, cb) {
+      db.prepare("DELETE FROM sessions WHERE id=?").run(id);
+      cb?.();
+    }
+  }
+  const store = new Store();
+  setInterval(
+    () => db.exec("DELETE FROM sessions WHERE expires<=unixepoch()"),
+    60000,
+  ).unref();
+  const auth = session({
+    secret: SESSION_SECRET,
+    name: "__Host-qzym-ssh",
+    store,
+    resave: false,
+    saveUninitialized: false,
+    cookie: { httpOnly: true, sameSite: "lax", secure: true, maxAge: 3600000 },
+  });
+  const app = express(),
+    server = createServer(app);
+  app.set("trust proxy", 1);
+  app.use(helmet(), express.json({ limit: "8kb" }), (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    if (
+      req.method !== "GET" &&
+      (req.get("Origin") !== ORIGIN || !req.is("application/json"))
+    )
+      return res.sendStatus(403);
+    next();
+  });
+  app.get("/healthz", (req, res) => {
+    db.prepare("SELECT 1").get();
+    res.json({ ok: true });
+  });
+  app.use(auth);
+  let config;
+  async function provider() {
+    return (config ??= await oidc.discovery(
+      new URL(ISSUER),
+      CLIENT_ID,
+      CLIENT_SECRET,
+    ));
+  }
+  const callback = ORIGIN + "/auth/callback";
+  app.get("/auth/login", async (req, res) => {
+    const p = await provider(),
+      verifier = oidc.randomPKCECodeVerifier(),
+      state = oidc.randomState(),
+      nonce = oidc.randomNonce();
+    req.session.flow = { verifier, state, nonce, time: Date.now() };
+    res.redirect(
+      oidc.buildAuthorizationUrl(p, {
+        redirect_uri: callback,
+        scope: "openid profile",
+        state,
+        nonce,
+        code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
+        code_challenge_method: "S256",
+      }).href,
+    );
+  });
+  app.get("/auth/callback", async (req, res) => {
+    const flow = req.session.flow;
+    delete req.session.flow;
+    if (!flow || Date.now() - flow.time > 600000)
+      return res.redirect("/?auth=expired");
+    const tokens = await oidc.authorizationCodeGrant(
+      await provider(),
+      new URL(ORIGIN + req.originalUrl),
+      {
+        pkceCodeVerifier: flow.verifier,
+        expectedState: flow.state,
+        expectedNonce: flow.nonce,
+        idTokenExpected: true,
+      },
+    );
+    const sub = tokens.claims()?.sub;
+    if (!allowed.has(sub)) return res.redirect("/?auth=denied");
+    await new Promise((resolve, reject) =>
+      req.session.regenerate((e) => (e ? reject(e) : resolve())),
+    );
+    req.session.user = sub;
+    req.session.deadline = Date.now() + 3600000;
+    log.run(sub, "login", "", "成功");
+    res.redirect("/");
+  });
+  const valid = (s) => allowed.has(s?.user) && s?.deadline > Date.now();
+  app.use("/api", (req, res, next) =>
+    valid(req.session) ? next() : res.status(401).json({ error: "请登录" }),
+  );
+  app.get("/api/me", (req, res) =>
+    res.json({ user: req.session.user, admins: [...allowed] }),
+  );
+  app.post("/api/logout", (req, res) =>
+    req.session.destroy(() => res.json({ ok: true })),
+  );
+  app.get("/api/operations", (req, res) =>
+    res.json(
+      db.prepare("SELECT * FROM operations ORDER BY id DESC LIMIT 500").all(),
+    ),
+  );
+  for (const op of ["overview", "history", "frames"]) {
+    app.get("/api/" + op, async (req, res) => {
+      if (op === "frames" && !Number(req.query.after))
+        log.run(req.session.user, "play", String(req.query.rec), "已请求");
+      const data = await call(op, req.query);
+      if (op === "overview")
+        data.database = {
+          version: db.prepare("SELECT sqlite_version() v").get().v,
+          bytes: db
+            .prepare(
+              "SELECT page_count*page_size b FROM pragma_page_count(),pragma_page_size()",
+            )
+            .get().b,
+        };
+      res.json(data);
+    });
+  }
+  for (const op of [
+    "on",
+    "on-admin",
+    "extend",
+    "reset",
+    "off",
+    "disconnect",
+    "clean",
+    "policy",
+    "check",
+  ]) {
+    app.post("/api/" + op, async (req, res) => {
+      const { key, minutes, note, days, mb, reserve, record } = req.body;
+      const { lastInsertRowid } = log.run(
+        req.session.user,
+        op,
+        JSON.stringify({ key, minutes, note, days, mb, reserve, record }),
+        "待核实",
+      );
+      const mark = (result) =>
+        db
+          .prepare("UPDATE operations SET result=? WHERE id=?")
+          .run(result, lastInsertRowid);
+      try {
+        const data =
+          op === "check"
+            ? db.prepare("PRAGMA quick_check").get()
+            : await call(op, req.body);
+        mark("成功");
+        io.emit("changed");
+        res.json(data);
+      } catch (e) {
+        mark("失败或未确认");
+        throw e;
+      }
+    });
+  }
+  app.use((err, req, res, next) => {
+    console.error(req.path, err.name, err.code || "");
+    if (req.path.startsWith("/auth/")) return res.redirect("/?auth=error");
+    res
+      .status(400)
+      .json({ error: req.path.startsWith("/api/") ? err.message : "请求失败" });
+  });
+  const io = new Server(server, {
+    allowRequest: (req, cb) => cb(null, req.headers.origin === ORIGIN),
+    transports: ["websocket"],
+  });
+  io.engine.use(auth);
+  io.use((s, next) =>
+    valid(s.request.session) ? next() : next(new Error("请登录")),
+  );
+  io.on("connection", (s) => {
+    // Never send terminal content over a broadcast channel.
+    const timer = setInterval(
+      () =>
+        store.get(s.request.sessionID, (_, v) => {
+          if (!valid(v)) s.disconnect(true);
+          else s.emit("tick");
+        }),
+      10000,
+    );
+    s.on("disconnect", () => clearInterval(timer));
+  });
+  return { server, db, io };
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  build(process.env).server.listen(3000);

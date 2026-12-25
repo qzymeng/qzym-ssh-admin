@@ -1,0 +1,10 @@
+[Unit]
+Description=QZYM SSH agent
+After=systemd-logind.service auditd.service local-fs.target
+[Service]
+ExecStart=/usr/bin/python3 -E -s /opt/qzym-ssh/agent.py
+Restart=always
+RestartSec=4
+UMask=0077
+[Install]
+WantedBy=multi-user.target

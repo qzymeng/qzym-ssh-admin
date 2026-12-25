@@ -1,0 +1,9 @@
+services:
+  backend:
+    networks:
+      - default
+      - panel
+networks:
+  panel:
+    external: true
+    name: 1panel-network

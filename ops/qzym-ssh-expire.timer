@@ -1,0 +1,8 @@
+[Unit]
+Description=Check temporary SSH leases
+[Timer]
+OnBootSec=5
+OnUnitActiveSec=10
+AccuracySec=1
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,27 @@
+name: qzym-ssh
+services:
+  backend:
+    image: qzym-ssh-backend:${RELEASE:-local}
+    build: ./qzym-ssh-backend
+    container_name: qzym-ssh-backend
+    user: "${APP_ID:-27183}:${APP_ID:-27183}"
+    restart: unless-stopped
+    env_file: .runtime/backend.env
+    ports:
+      - "127.0.0.1:${PORT:-18301}:3000"
+    volumes:
+      - ./.runtime/database:/data
+      - ./.runtime/host/socket:/ipc:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+      start_period: 10s
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"

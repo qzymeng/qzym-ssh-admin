@@ -1,0 +1,92 @@
+# QZYM SSH 管理中心
+
+在项目根目录以 root 执行。仅在已确认来源的代码上运行部署或恢复脚本。
+
+| 命令 | 用途 |
+|---|---|
+| `bash deploy.sh` | 首次初始化，已有发布时快进拉取 GitHub 并更新 |
+| `bash deploy.sh init` | 显式初始化，已部署时拒绝执行 |
+| `bash deploy.sh update` | 检查工作区并执行 git pull --ff-only 后发布 |
+| `bash deploy.sh publish` | 直接发布本地代码，适合手工上传或改配置后使用 |
+| `bash deploy.sh start` | 启动已有服务 |
+| `bash deploy.sh status` | 检查 Compose 和 Agent |
+| `bash backup.sh` | 生成完整备份及 SHA-256 文件 |
+| `bash restore.sh --verify backups/文件名.tar.gz` | 只校验，不安装或启动 |
+| `bash restore.sh` | 自动选择唯一包，有多个包时交互选择 |
+| `bash restore.sh backups/文件名.tar.gz` | 指定可信备份恢复到空项目 |
+| `bash deploy.sh --help` / `bash backup.sh --help` / `bash restore.sh --help` | 查看命令 |
+
+## 首装前
+
+目标为单台 Ubuntu 24.04，使用 systemd、OpenSSH、Bash、Python 3.11+、Git、Docker Engine 和支持 up --wait 的 Compose V2。项目针对 1Panel V2.6.1 的静态网站和容器管理方式设计。没有面板也能使用自建 HTTPS 反向代理和独立站点目录。容器构建使用 Node 24，无需宿主机 Node。需要访问 Docker、npm、系统软件源和 Logto。
+
+1. 保留现有 SSH 连接和云控制台救援入口。首次接管已有 ai-readonly 账号前，用原脚本检查状态并结束旧授权，核实其 UID ≥ 1000、主目录 /home/ai-readonly、组权限、独立 sudoers 规则、公钥及后台任务。原 ai-access.sh 不会被覆盖。不要同时使用旧脚本授予权限，旧脚本不写入本项目租约。
+2. 在现有 Logto 新建 Traditional Web 应用，回调填 `https://ssh.qzym.top/auth/callback`。准备 issuer（通常以 /oidc 结束）、应用 ID、密钥、允许登录的用户 sub。建议在 Logto 强制 MFA。这里直接使用 OIDC，不依赖 qzym-auth-bridge。白名单内均为全权管理员。登录状态在当前子域名有效一小时，退出只销毁本地会话。Logto 侧禁用账号不会立即销毁现有会话，紧急撤权请同步移除 .env 的 ADMINS 并重新发布。
+3. 解析 ssh.qzym.top，在 1Panel 新建独立静态网站并开启 HTTPS，记下**宿主机实际网站根目录**。不可与项目目录互相包含。若已有首页，首次发布会要求输入域名确认接管，并保留 .runtime/original-index.html。脚本添加带哈希的 assets 文件，最后原子替换 index.html。保留其他站点文件。
+4. 使用 root 将代码克隆到独立目录，目录及上级不要给不可信用户写权限。下面的仓库地址需要替换为实际地址。若复制了源码压缩包，没有 Git 远程时用 publish 更新。
+
+```bash
+git clone <GitHub仓库地址> /usr/code/qzym-ssh
+cd /usr/code/qzym-ssh
+bash deploy.sh
+bash deploy.sh status
+```
+
+脚本询问站点目录、Logto 配置及管理员 ID，自动生成 Session 密钥并将配置写入 .env。使用简单 KEY=value 文本，不加引号，多个管理员用英文逗号分隔。保留首次配置，后续不会轮换密钥。项目内 .runtime 和 backups 只供运行和运维使用，不应进入 Git、网站或公共文件服务。
+
+### 1Panel 站点和编排
+
+在 HTTPS server 块合并 [ops/openresty.conf](ops/openresty.conf)，避免重复创建 location /。保存前执行面板的配置检测。必须转发 /auth/、/api/ 和 /socket.io/，覆盖客户端传入的 X-Forwarded-Proto。代理日志建议隐藏认证回调查询串。
+
+- OpenResty 在宿主机或 host 网络时，使用模板的 127.0.0.1:18301。端口冲突可调整 .env 中 PORT 并同步修改代理。
+- OpenResty 使用 1panel-network 桥接网络时，首装网络问题选 y，并把模板中两个上游都改成 qzym-ssh-backend:3000。后端重建后若代理仍缓存旧地址，请重新加载 OpenResty。只将可信容器加入同一网络。
+- 固定编排名 qzym-ssh，容器 qzym-ssh-backend，使用根目录 docker-compose.yml；桥接模式还要叠加 ops/panel-network.yml。脚本通过 Compose CLI 管理，不修改 1Panel 数据库。容器页可用于状态、日志、重启。外部编排是否可直接编辑取决于面板识别，避免在面板另建同名项目。日常更新走部署脚本。
+- SQLite 是文件数据库。管理页面的系统设置提供占用、策略和管理库检查。两个库不依赖 1Panel 数据库实例。可在面板计划任务使用 `cd /usr/code/qzym-ssh && bash backup.sh`，执行身份为 root，路径按实际修改。
+
+## 部署影响与运行数据
+
+| 路径 | 内容 |
+|---|---|
+| qzym-ssh-frontend | Vue 3、Element Plus、ECharts、xterm.js |
+| qzym-ssh-backend | Express、Socket.IO、OIDC、Python Agent |
+| .runtime/database/main.db | 管理操作与本地登录会话，目录挂载到 /data |
+| .runtime/host/events.db | 审计事件、终端输出和时序、录制策略 |
+| .runtime/host/socket | 仅此目录只读挂载到容器 /ipc，Unix Socket 按组授权 |
+| .runtime/host/lease.json | 当前临时账号租约，不从备份恢复 |
+| .runtime/releases | 各发布版本的静态资源和 Agent 文件 |
+| .runtime/rollback | 更新前管理库快照及上一版本标识 |
+| .runtime/backend.env | 从 .env 生成的容器变量 |
+| backups | tar.gz 和独立校验文件 |
+
+部署会在缺失时安装 tlog、auditd、cron，创建过期锁定的 ai-readonly 账号（已有则保留），安装 /opt/qzym-ssh、/var/lib/qzym-ssh 链接、/usr/local/sbin/qzym-ai-access、/etc/profile.d/qzym-ssh.sh、/etc/audit/rules.d/85-qzym-ssh.rules 及 qzym-ssh-agent.service、qzym-ssh-expire.service 和 .timer。不会修改 sshd_config、重启 SSH、放开密码认证或调整防火墙。若系统策略禁止密码登录，生成的密码不能越过该策略。容器以 27183:27183 运行，该数字身份须空闲。Agent 以 root 接收受限操作，拥有此 Socket 的进程可操作临时账号，包括授予 sudo，后端和登录凭据应按高权限资产保护。
+
+部署后先从浏览器检查登录、会话详情和 Agent 状态。启用录制前请告知相关人员并在保留救援连接的情况下用第二个会话验证。若出现录制兼容问题，现有管理连接可先执行 `rm -f /run/qzym-ssh-record` 停止为新会话套用录制，再从页面关闭持久化策略。已启动的录制会持续到会话结束。
+
+## 管理与审计边界
+
+- 会话来源为 systemd-logind 标记为 sshd 或 sshd-session 的会话，详情显示关联终端进程。无 PAM、复用连接、转发、部分 SCP/SFTP 可能无法独立列出。按用户或 IP 过滤后可多选断开，root 需要再次确认。没有 Web SSH 输入功能。
+- `qzym-ai-access status`、`qzym-ai-access on 30`、`qzym-ai-access on-admin 15`、`qzym-ai-access off` 与页面共用 Agent。命令行默认 2880 分钟，页面默认 60 分钟，最长 7 天。到期检查约每 10 秒一次，开机补查，独立于 Web 和 Agent 主进程，chage 按日兜底。回收轮换并锁定密码、过期账号、结束用户进程、移出 sudo/docker。检查项仅供提示，未自动删除密钥、任务或用户文件。普通模式仍有文件写权限。sudo 能改动系统，回收不能撤销所有既往操作或已脱离用户的特权进程。
+- 全局录制默认关闭。开启后覆盖经过 /etc/profile.d 的新 SSH 交互式 Bash 登录，包括 root。使用 tlog journal 输出，默认不采集隐藏按键，终端已回显的文本仍可能含敏感数据。Bash 提示符钩子提供尽力而为的退出状态，可被用户覆盖。播放器按时序播放文本和窗口变化，支持倍速、定位、跟随最新。界面列出最近 300 条，单次回放上限约 30 万片段。二进制流、其他 Shell 和非交互式输出不保证回放。root 可干预本机记录。
+- auditd 规则覆盖有登录 UID 的 64 位 execve/execveat 以及 /etc/ssh、/etc/sudoers 的写入或属性事件。可能包含本地登录活动。项目仅摘录程序、用户、终端和系统调用信息，无法从启动成功判断最终退出码，也不采集完整参数或文件内容差异。底层 auditd 原始日志可能包含参数。日志采集依赖常规 audit.log 格式，Agent 停机期间可能缺失。登录趋势来自 journald。
+- 审计库默认保留 30 天，目标上限 20480 MB，至少留 1024 MB，约每 30 秒清理。优先删除过期和较早结束的录像，仍不足时清理旧事件或暂停写入，可能短暂越限。此设置不管理系统 journal、audit.log、管理操作日志、历史版本、备份或镜像。请单独配置系统日志轮转和磁盘监控。
+
+## 更新、失败与回退
+
+`bash deploy.sh` 仅在 GitHub origin 且工作区干净时快进拉取当前分支上游。端口、命名或路径冲突会停止。脚本互斥运行。构建用临时 Node 容器，后端按唯一标签构建。准备完成后更新 Agent，等待容器健康再切换首页。已有版本激活失败时尝试切回旧镜像、Agent 和前端，不能撤销系统包安装、审计规则变更或新写入的业务数据。当前只有初始表结构。以后涉及不兼容迁移前先备份，并在隔离环境演练恢复。
+
+首装中断请排除错误后再次执行部署命令。已有 pending 的未完成首装会重试激活原发布。检查 `journalctl -u qzym-ssh-agent -u qzym-ssh-expire`、`docker logs qzym-ssh-backend`、`systemctl status qzym-ssh-expire.timer`。502 检查 OpenResty 网络和代理地址，认证失败核对 issuer、回调、sub 和 HTTPS 请求头。auditd 规则锁定时应由主机管理员协调加载，不要清空其他项目的规则。
+
+## 备份与灾难恢复
+
+1. 运行 backup.sh。脚本使用 SQLite 在线备份分别快照两个库，清除快照中的登录会话和旧日志游标。两个快照时间可能略有差异。保存 .env、实际运行镜像、当前静态资源、Agent、Compose 副本、版本元数据、架构、表计数和文件 SHA-256。归档完成后重新解包校验，再发布到 backups。直接保存现有镜像，不创建临时镜像，不执行全局 prune。临时容器使用 --rm，临时工作目录随任务退出清理。历史版本、镜像和备份保留，需按需独立归档。
+2. 将 tar.gz 和 .sha256 一起下载到独立加密存储。**备份包本身未加密，内含密钥与敏感终端内容。** 校验用于发现损坏，不能证明来源可信。恢复会以 root 安装备份中的 Agent 并加载镜像，只允许使用可信包。
+3. 新机器准备基础环境、独立网站和外部 Logto。克隆对应版本项目，上传备份到 backups。先运行 restore.sh --verify 再执行 restore.sh。恢复前不要运行 init。脚本拒绝覆盖已有配置、数据库和发布目录，检查归档路径、校验值及 SQLite 完整性，按需询问新网站路径。原站点目录仍存在时请先核对它是否专用。
+4. 同架构加载归档镜像并核对 ID。不同架构尝试从检出的源码重新构建，依赖网络及兼容环境。编排、主机服务和审计模板使用检出版本。恢复后检查 status、HTTPS 登录、审计记录和终端回放。失败时保留原备份及现场，若已写入部分数据，先核对 pending 和服务日志，禁止在非空目录重复强制导入。
+5. 不包含系统账号和家目录、系统私钥、云服务器和 1Panel 状态、外部 Logto、DNS、证书、实际反向代理、系统原始日志或其他项目。不会重放临时授权。恢复到已有系统时仍需检查旧账号权限。
+
+## 本地开发与验证
+
+- Node.js 24。在两个项目子目录分别执行 npm ci。前端用 npm run dev 或 npm run build。后端测试执行 npm test，启动需容器环境配置和宿主机 Agent。
+- Linux 根目录执行 python3 ops/test_ops.py 和 python3 ops/test_lifecycle.py。使用临时文件、SQLite 及 Unix Socket，模拟 Docker、主机安装和身份变更，不触碰生产环境。
+- 构建前端后，装有 Python Playwright 和 Chrome 的环境可执行 python ops/test_ui.py。浏览器使用模拟 API 和临时静态服务。
+- 本地未实际运行 Docker、1Panel 或云端 Logto，未修改生产 SSH。上线前应在隔离的 Ubuntu 主机验证 sudo 回收、审计规则、录像、容器健康和整机恢复。

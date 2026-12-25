@@ -1,0 +1,9 @@
+[Unit]
+Description=Expire QZYM temporary access
+After=local-fs.target
+Before=ssh.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -E -s /opt/qzym-ssh/agent.py expire
+[Install]
+WantedBy=multi-user.target
