@@ -1,5 +1,11 @@
 import { pipeline } from "node:stream/promises";
-import { decodeFrame, transcript, foldLine, summary } from "./transcript.ts";
+import {
+  decodeFrame,
+  transcript,
+  foldLine,
+  summaryLines,
+  FOLD_TAIL,
+} from "./transcript.ts";
 
 const formats = new Map([
   ["smart", "智能过程 TXT"],
@@ -90,15 +96,22 @@ function htmlLine(line, content = line.text) {
 function render(group, format) {
   const { lines, latest, progress } = group;
   if (format === "raw") return lines.map((line) => text(line)).join("");
+  const summaries = summaryLines(group);
   if (format === "smart") {
     if (lines.length === 1) return text(latest);
     const steps =
-      progress.key === "build"
+      progress.key === "build" && !progress.done
         ? lines.slice(lines.lastIndexOf(latest) + 1)
         : [];
     return (
-      text(latest, summary(group) + "  [合并 " + lines.length + " 行]") +
-      steps.map((line) => text(line)).join("")
+      summaries
+        .map((line, i) =>
+          text(
+            line,
+            line.text + (i === 0 ? "  [合并 " + lines.length + " 行]" : ""),
+          ),
+        )
+        .join("") + steps.map((line) => text(line)).join("")
     );
   }
   const rows = lines
@@ -111,7 +124,7 @@ function render(group, format) {
       : ' <progress max="100" value="' + progress.percent + '"></progress>';
   return (
     "<details><summary>" +
-    htmlLine(latest, summary(group)) +
+    summaries.map((line) => htmlLine(line)).join("<br>") +
     bar +
     " <small>展开 " +
     lines.length +
@@ -151,7 +164,7 @@ async function* generate(call, meta, format, zone, content, check) {
     const parts = [];
     for (const line of ready) {
       foldLine(groups, line, 0);
-      if (groups.length > 1) parts.push(render(groups.shift(), format));
+      if (groups.length > FOLD_TAIL) parts.push(render(groups.shift(), format));
     }
     if (content) {
       yield content;
@@ -160,7 +173,7 @@ async function* generate(call, meta, format, zone, content, check) {
     if (parts.length) yield parts.join("");
   }
   if (count !== meta.total) throw Error("录像不完整");
-  if (groups.length) yield render(groups[0], format);
+  for (const group of groups) yield render(group, format);
   if (format === "html") yield "</body></html>";
 }
 

@@ -4,7 +4,7 @@ import {
   transcript,
   foldLine,
   decodeFrame,
-  summary,
+  summaryLines,
 } from "../src/transcript.ts";
 
 test("tlog handles split control sequences, unicode, CR overwrites and resize", () => {
@@ -61,7 +61,10 @@ test("keep progress per task and preserve every warning and ordinary line", () =
     groups.map((g) => g.lines.length),
     [3, 1, 1, 2, 1, 1, 1, 1],
   );
-  assert.equal(summary(groups[0]), done.trim().replace(/\s+/g, " "));
+  assert.equal(
+    summaryLines(groups[0])[0].text,
+    done.trim().replace(/\s+/g, " "),
+  );
   assert.equal(groups[3].progress.percent, 100);
 });
 test("BuildKit repaints, downloads, apt and npm group without swallowing failures", () => {
@@ -84,5 +87,57 @@ test("BuildKit repaints, downloads, apt and npm group without swallowing failure
     groups.map((g) => g.lines.length),
     [4, 1, 2, 2, 2, 2],
   );
-  assert.match(summary(groups[0]), /FINISHED/);
+  assert.match(summaryLines(groups[0])[0].text, /FINISHED/);
+});
+
+test("Compose refresh gaps, headers and interleaved containers preserve the source order", () => {
+  const a = "⠋ Container backend Recreate 0.1s",
+    b = "⠇ Container worker Starting 0.2s";
+  const endA = "✔ Container backend Healthy 16.3s",
+    endB = "✔ Container worker Started 1.4s";
+  const groups = fold([
+    "[+] up 0/2",
+    a,
+    "",
+    b,
+    "  ",
+    "[+] up 1/2",
+    endB,
+    "",
+    "",
+    a.replace("Recreate", "Waiting"),
+    "\u2800",
+    "[+] up 2/2",
+    endA,
+    endB,
+    "",
+    "发布成功",
+  ]);
+  assert.equal(groups.length, 3);
+  assert.deepEqual(
+    summaryLines(groups[0]).map((l) => l.text),
+    [endA, endB],
+  );
+  assert.equal(groups[1].latest.text, "");
+  assert.equal(groups[2].latest.text, "发布成功");
+});
+
+test("only matching progress absorbs blank rows; warning and command boundaries remain visible", () => {
+  const a = "⠋ Container backend Recreate 0.1s";
+  for (const separator of [
+    "root# echo ok",
+    "⚠ Warning: wait",
+    "✘ Container backend Error 0.2s",
+    "=> ERROR failed to build 0.2s",
+    "fatal: denied",
+    "⠙ Container backend Unhealthy 0.2s",
+  ]) {
+    assert.equal(fold([a, "", separator, "", a]).length, 5);
+  }
+  assert.equal(
+    fold(["Counting objects: 10% (1/10)", "", "Counting objects: 20% (2/10)"])
+      .length,
+    1,
+  );
+  assert.equal(fold([a, "", "Counting objects: 20% (2/10)"]).length, 3);
 });

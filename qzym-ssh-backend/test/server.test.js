@@ -37,6 +37,33 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
       }
       if (op === "export_frames") {
         assert.equal(data.until, 101);
+        if (data.rec === "multi") {
+          const special = new Map([
+            [1, "[+] Building 1.1s (13/13) FINISHED"],
+            [2, " => exporting to image 0.3s"],
+            [3, "[+] up 0/2"],
+            [4, "⠋ Container db Starting 0.0s"],
+            [97, "✔ Container db Started 5.0s"],
+            [98, "⠋ Container api Waiting 6.1s"],
+            [99, ""],
+            [100, "  "],
+            [101, "✔ Container api Healthy 6.2s"],
+          ]);
+          return Array.from(
+            { length: Math.min(100, 101 - data.after) },
+            (_, i) => {
+              const id = data.after + i + 1;
+              return {
+                id,
+                pos: id * 1000,
+                timing: "",
+                output:
+                  (special.get(id) ??
+                    (id % 2 ? "" : "⠋ Container api Waiting 5.0s")) + "\r\n",
+              };
+            },
+          );
+        }
         return Array.from(
           { length: Math.min(100, 101 - data.after) },
           (_, idx) => {
@@ -172,6 +199,20 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.ok(
     logs.some((x) => x.action === "export" && x.result === "失败或中断"),
   );
+  const multi = await (await exp("smart", "multi")).text();
+  assert.match(multi, /FINISHED/);
+  assert.doesNotMatch(multi, /exporting to image|Waiting|Starting/);
+  assert.match(multi, /\[00:01:37\] ✔ Container db Started/);
+  assert.match(multi, /\[00:01:41\] ✔ Container api Healthy/);
+  const multiHtml = await (await exp("html", "multi")).text();
+  assert.match(
+    multiHtml,
+    /<summary>[^<]*<time>.*db Started.*<br>.*api Healthy/,
+  );
+  assert.match(multiHtml, /exporting to image/);
+  assert.equal((multiHtml.match(/<details>/g) || []).length, 2);
+  const multiRaw = await (await exp("raw", "multi")).text();
+  assert.equal((multiRaw.match(/^\[\d\d:\d\d:\d\d\]/gm) || []).length, 101);
   assert.equal(
     (await post("role", { id: "guest", role: "auditor" })).status,
     200,

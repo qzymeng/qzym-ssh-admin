@@ -12,7 +12,8 @@ import {
   decodeFrame,
   transcript,
   foldLine,
-  summary,
+  summaryLines,
+  FOLD_TAIL,
   type Line,
   type Group,
 } from "../../qzym-ssh-backend/src/transcript";
@@ -36,6 +37,12 @@ const mode = ref<"smart" | "raw" | "play">("smart"),
   follow = ref(!!props.row.active),
   lines = shallowRef<Line[]>([]);
 const writeLine = transcript(props.row.start, lines.value);
+const foldedCount = computed(() =>
+  groups.value.reduce(
+    (sum, group) => sum + group.lines.length - (group.targets?.size ?? 1),
+    0,
+  ),
+);
 const expanded = ref(new Set<number>());
 function showRefreshes(event: Event, first: number) {
   if ((event.target as HTMLDetailsElement).open) {
@@ -156,7 +163,7 @@ async function load() {
     batch.forEach(append);
     if (batch.length) {
       // A frame may finish the previous line and make it join the preceding group.
-      const tail = groups.value.splice(-2);
+      const tail = groups.value.splice(-(FOLD_TAIL + 1));
       for (let i = tail[0]?.first ?? 0; i < lines.value.length; i++)
         foldLine(groups.value, lines.value[i], i);
       triggerRef(groups);
@@ -215,10 +222,8 @@ onBeforeUnmount(() => {
   </div>
   <div v-if="full" class="line info">
     <small
-      >{{ lines.length }} 行<span
-        v-if="mode === 'smart' && lines.length > groups.length"
-      >
-        · 折叠 {{ lines.length - groups.length }} 行</span
+      >{{ lines.length }} 行<span v-if="mode === 'smart' && foldedCount">
+        · 折叠 {{ foldedCount }} 行</span
       ></small
     >
     <span class="push"></span>
@@ -249,16 +254,22 @@ onBeforeUnmount(() => {
           :open="expanded.has(group.first)"
           @toggle="showRefreshes($event, group.first)"
         >
-          <summary class="output">
-            <time>{{ group.latest.time }}</time>
-            <div class="compact">
-              <span>{{ summary(group) }}</span>
-              <progress
-                v-if="group.progress?.percent !== undefined"
-                max="100"
-                :value="group.progress.percent"
-              ></progress>
-              <b>{{ group.lines.length }} 行</b>
+          <summary>
+            <div
+              v-for="(item, j) in summaryLines(group)"
+              :key="j"
+              class="output"
+            >
+              <time>{{ item.time }}</time>
+              <div class="compact">
+                <span>{{ item.text }}</span>
+                <progress
+                  v-if="group.progress?.percent !== undefined"
+                  max="100"
+                  :value="group.progress.percent"
+                ></progress>
+                <b v-if="j === 0">{{ group.lines.length }} 行</b>
+              </div>
             </div>
           </summary>
           <template v-if="expanded.has(group.first)">

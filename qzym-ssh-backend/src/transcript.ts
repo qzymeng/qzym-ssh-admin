@@ -91,6 +91,8 @@ export function decodeFrame(
 
 type Progress = {
   key: string;
+  target?: string;
+  header?: boolean;
   percent?: number;
   done?: boolean;
   step?: boolean;
@@ -100,23 +102,36 @@ export type Group = {
   lines: Line[];
   latest: Line;
   progress?: Progress;
+  targets?: Map<string, { line: Line; done: boolean }>;
 };
+
+// Hold the group plus a few empty rows until we know whether a repaint follows.
+export const FOLD_TAIL = 4;
 
 function progress(raw: string): Progress | undefined {
   if (raw.length > 2048) return;
   const text = raw.trim();
   if (
-    /\b(?:err(?:or)?s?|warn(?:ing)?s?|fail(?:ed|ure)?|fatal|denied|panic|unhealthy|invalid|timeout|exception|aborted|cancelled)\b|错误|警告|失败|异常|超时|[⚠✘❌]/i.test(
+    /\b(?:err(?:or)?s?|warn(?:ing)?s?|fail(?:ed|ure)?|fatal|denied|panic|unhealthy|invalid|timeout|exception|aborted|cancell?ed)\b|错误|警告|失败|异常|超时|[⚠✘❌]/i.test(
       text,
     )
   )
     return;
+  const header =
+    /^\[\+\]\s+(up|build|pull|down|start|stop|restart|Running)\s+\d+\/\d+(?:\s+[\d.]+s)?$/.exec(
+      text,
+    );
+  if (header) return { key: "compose", header: true };
   const docker =
-    /^[⠁-⣿✔✓]\s+((?:Container|Network|Volume|Image)\s+\S+)\s+(Waiting|Recreate|Recreated|Starting|Started|Creating|Created|Pulling|Pulled|Running|Healthy|Stopping|Stopped|Removing|Removed)\s+[\d.]+s$/.exec(
+    /^[⠁-⣿✔✓]\uFE0F?\s+((?:Container|Network|Volume|Image)\s+\S+)\s+(Waiting|Recreate|Recreated|Starting|Started|Creating|Created|Pulling|Pulled|Building|Built|Running|Healthy|Stopping|Stopped|Removing|Removed|Restarting|Restarted)\s+[\d.]+s$/.exec(
       text,
     );
   if (docker) {
-    return { key: "compose:" + docker[1], done: /^[✔✓]/.test(text) };
+    return {
+      key: "compose",
+      target: docker[1].replace(/\s+/g, " "),
+      done: /^[✔✓]/.test(text),
+    };
   }
   const build =
     /^\[\+\] Building [\d.]+s \((\d+)\/(\d+)\)( FINISHED)?\s*(?:\S+)?$/.exec(
@@ -152,49 +167,83 @@ function progress(raw: string): Progress | undefined {
   if (npm) return { key: "npm:" + npm[1] };
 }
 
-// Keep refreshes in order. Never fold across unrecognised output or warnings.
-export function foldLine(groups: Group[], line: Line, index: number) {
-  const p = progress(line.text);
-  const last = groups.at(-1);
-  const previous = last?.progress;
-  // Compose prints a final repaint header between the spinner and the status.
-  if (
-    last &&
-    previous?.key.startsWith("compose:") &&
-    !previous.done &&
-    /^\[\+\] up 1\/1$/.test(line.text.trim()) &&
-    last.lines.length < 4095
-  ) {
-    last.lines.push(line);
-    return;
-  }
-  if (
-    last &&
-    p &&
-    previous &&
-    p.key === previous.key &&
-    (!previous.done || p.step) &&
-    last.lines.length < 4096 &&
-    (p.key === "build" || (p.percent ?? 0) >= (previous.percent ?? 0))
-  ) {
-    last.lines.push(line);
-    if (!p.step) {
-      last.latest = line;
-      last.progress = p;
+function canJoin(group: Group, next: Progress, line: Line) {
+  const prev = group.progress;
+  if (!prev || prev.key !== next.key) return false;
+  if (next.key === "compose") {
+    // A completed target starting over signals a separate run. A completed
+    // replica may still be repainted while other replicas are waiting.
+    if (next.header) {
+      if (
+        prev.header &&
+        group.latest.text.trim().split(/\s+/)[1] !==
+          line.text.trim().split(/\s+/)[1]
+      )
+        return false;
+      return (
+        !group.targets ||
+        !Array.from(group.targets.values()).every((item) => item.done)
+      );
     }
-    return;
+    const old = group.targets?.get(next.target!);
+    return (
+      !old?.done ||
+      next.done ||
+      /\b(?:Created|Recreated|Started)\s+[\d.]+s$/.test(old.line.text)
+    );
   }
-  groups.push({
-    first: index,
-    lines: [line],
-    latest: line,
-    progress: p?.step ? undefined : p,
-  });
+  return (
+    (!prev.done || next.step) && (next.percent ?? 0) >= (prev.percent ?? 0)
+  );
 }
 
-export function summary(group: Group) {
-  const raw = group.latest.text;
-  if (group.lines.length === 1) return raw;
-  if (group.progress?.key === "spinner") return "进度刷新";
-  return raw.trim().replace(/\s{2,}/g, " ");
+function update(group: Group, line: Line, p: Progress) {
+  if (p.target) {
+    group.targets ??= new Map();
+    group.targets.set(p.target, { line, done: !!p.done });
+  }
+  if (!p.step && !(p.header && group.targets)) {
+    group.latest = line;
+    group.progress = p;
+  }
+}
+
+// Only absorb a blank separator after both sides match the same progress block.
+export function foldLine(groups: Group[], line: Line, index: number) {
+  const p = progress(line.text);
+  if (p) {
+    let offset = 1;
+    while (
+      offset < FOLD_TAIL &&
+      groups.length >= offset &&
+      /^[\s\u200b\u2800]*$/.test(groups.at(-offset)!.latest.text)
+    )
+      offset++;
+    const last = groups.at(-offset);
+    if (last && last.lines.length + offset <= 4096 && canJoin(last, p, line)) {
+      if (offset > 1)
+        for (const gap of groups.splice(1 - offset))
+          last.lines.push(...gap.lines);
+      last.lines.push(line);
+      update(last, line, p);
+      return;
+    }
+  }
+  const group: Group = { first: index, lines: [line], latest: line };
+  if (p && !p.step) update(group, line, p);
+  groups.push(group);
+}
+
+export function summaryLines(group: Group): Line[] {
+  if (group.lines.length === 1) return [group.latest];
+  const latest = group.targets
+    ? Array.from(group.targets.values(), (entry) => entry.line)
+    : [group.latest];
+  return latest.map((line) => ({
+    time: line.time,
+    text:
+      group.progress?.key === "spinner"
+        ? "进度刷新"
+        : line.text.trim().replace(/\s{2,}/g, " "),
+  }));
 }

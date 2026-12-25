@@ -94,7 +94,7 @@ def route(r):
                 dict(
                     id=1,
                     pos=0,
-                    output="first\r\n⠋ Container demo Waiting 1.0s\r\n⠙ Container demo Waiting 1.1s\r\n✔ Container demo Healthy 1.2s\r\nremote: Counting objects: 12% (1/8)\rremote: Counting objects: 100% (8/8), done.\r\nsecond",
+                    output="first\r\n[+] up 0/2\r\n⠋ Container demo Waiting 1.0s\r\n\r\n⠙ Container worker Starting 1.1s\r\n[+] up 2/2\r\n✔ Container demo Healthy 1.2s\r\n✔ Container worker Started 1.3s\r\nremote: Counting objects: 12% (1/8)\rremote: Counting objects: 100% (8/8), done.\r\nsecond",
                     timing=">7+2000",
                 )
             ]
@@ -204,6 +204,11 @@ with (
                 page.get_by_text("实时旁观", exact=True).first.click()
                 page.get_by_text("second", exact=True).wait_for(timeout=4000)
                 assert page.locator(".transcript details").count() == 2
+                assert "折叠 6 行" in page.locator(".info").inner_text()
+                summary = page.locator(".transcript summary").first
+                assert "demo Healthy" in summary.inner_text()
+                assert "worker Started" in summary.inner_text()
+                assert "Waiting" not in summary.inner_text()
                 assert (
                     page.locator(".transcript progress").get_attribute("value") == "100"
                 )
@@ -216,7 +221,7 @@ with (
                     path=f".play/recording-{width}.png"
                 )
                 page.get_by_text("原始过程", exact=True).click()
-                assert page.locator(".transcript .output time").count() == 7
+                assert page.locator(".transcript .output time").count() == 11
                 page.get_by_text("智能过程", exact=True).click()
                 if label == "在线会话":
                     for title, filename in [
