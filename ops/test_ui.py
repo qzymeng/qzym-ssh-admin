@@ -65,10 +65,16 @@ def route(r):
         return
     r.fulfill(
         json={
-            "me": {"user": "fixture", "role": "admin", "nickname": "测试用户"},
-            "members": [dict(id="fixture", role="admin", nickname="测试用户")],
+            "me": {
+                "user": "fixture",
+                "role": "admin",
+                "logtoName": "测试用户",
+                "nickname": "",
+            },
+            "members": [dict(id="fixture", role="admin", nickname="")],
             "directory": [dict(id="other", name="测试成员")],
-            "nickname": {"nickname": "管理员甲"},
+            "nickname": r.request.post_data_json if name == "nickname" else {},
+            "logout": {"ok": True},
             "overview": host,
             "operations": [],
             "history": [],
@@ -113,10 +119,20 @@ with (
         page.get_by_text("12/01 09:00", exact=False).first.wait_for(timeout=4000)
         if width < 780:
             page.locator(".mobile").click()
+        link = page.get_by_role("link", name="账号与安全")
+        assert link.get_attribute("href") == "https://auth.qzym.top/account/security"
+        assert link.get_attribute("target") == "_blank"
+        assert "fixture" not in page.locator("footer").inner_text()
         page.get_by_text("测试用户", exact=True).click()
-        page.get_by_placeholder("留空显示 Logto 用户 ID").fill("管理员甲")
+        page.get_by_placeholder("留空使用 Logto 昵称").fill("管理员甲")
         page.get_by_text("保存昵称").click()
         page.wait_for_timeout(450)
+        if width < 780:
+            page.locator(".mobile").click()
+        page.locator("footer").get_by_text("管理员甲").click(timeout=4000)
+        page.get_by_text("恢复默认", exact=True).click()
+        page.wait_for_timeout(450)
+        assert "测试用户" in page.locator("footer").text_content()
         for label in (
             "在线会话",
             "临时授权",
@@ -149,6 +165,18 @@ with (
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(450)
             assert page.evaluate("document.documentElement.scrollWidth") <= width, label
+        if width < 780:
+            page.locator(".mobile").click()
+        page.route(
+            "https://qzym.top/**", lambda route: route.fulfill(body="mock logout")
+        )
+        page.locator("footer").get_by_text("退出登录").click()
+        if width == 1366:
+            page.get_by_text("统一退出", exact=True).click()
+            page.wait_for_url("https://qzym.top/auth/logout", timeout=5000)
+        else:
+            page.get_by_text("仅退出本站", exact=True).click()
+            page.wait_for_url("**/?auth=logout", timeout=5000)
         assert not errors, errors
         print("UI OK", width)
         page.close()

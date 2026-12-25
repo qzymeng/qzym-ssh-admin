@@ -1,4 +1,4 @@
-import { accounts, directory } from "../src/accounts.js";
+import { accounts, directory, logtoName } from "../src/accounts.js";
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -26,13 +26,21 @@ test("first boot imports admins only once and role changes revoke target session
 });
 test("Logto directory uses dedicated machine credentials and only returns display fields", async () => {
   let count = 0;
-  const read = directory(
+  const { list: read, nameFor } = directory(
     { ISSUER: "https://id.example/oidc", M2M_ID: "app", M2M_SECRET: "fixture" },
     async (url, options) => {
       if (String(url).endsWith("/token")) {
         count++;
         assert.equal(options.body.get("scope"), "read:users");
         return Response.json({ access_token: "example", expires_in: 300 });
+      }
+      if (String(url) === "https://id.example/api/users/user1") {
+        assert.equal(options.headers.Authorization, "Bearer example");
+        return Response.json({
+          id: "user1",
+          name: "姓名",
+          profile: { nickname: "云帆" },
+        });
       }
       assert.match(
         String(url),
@@ -47,8 +55,23 @@ test("Logto directory uses dedicated machine credentials and only returns displa
   for (const i of [1, 2]) {
     const data = await read(i);
     assert.equal(data[0].username, "hello");
+    assert.equal(data[0].logtoName, "hello");
     assert.equal("customData" in data[0], false);
   }
   assert.equal(count, 1);
-  await assert.rejects(directory({})(1), /机器应用/);
+  assert.equal(await nameFor("user1"), "云帆");
+  assert.equal(await directory({}).nameFor("user1"), "");
+  await assert.rejects(directory({}).list(1), /机器应用/);
+});
+test("display name prefers Logto nickname and never falls back to a subject ID", () => {
+  assert.equal(
+    logtoName({ nickname: "  昵称  ", name: "姓名", username: "user" }),
+    "昵称",
+  );
+  assert.equal(
+    logtoName({ nickname: " ", name: "姓名", username: "user" }),
+    "姓名",
+  );
+  assert.equal(logtoName({ preferred_username: "login" }), "login");
+  assert.equal(logtoName({ sub: "opaque-id", id: "opaque-id" }), "");
 });

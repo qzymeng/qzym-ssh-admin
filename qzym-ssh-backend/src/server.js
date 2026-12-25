@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import net from "node:net";
 import { Server } from "socket.io";
 import { pathToFileURL } from "node:url";
-import { accounts, directory } from "./accounts.js";
+import { accounts, directory, logtoName } from "./accounts.js";
 
 export function agent(op, data) {
   return new Promise((resolve, reject) => {
@@ -59,7 +59,7 @@ export function build(env, call = agent, path = "/data/main.db") {
     "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, action TEXT, detail TEXT, result TEXT); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, expires INTEGER, body TEXT);",
   );
   const members = accounts(db, allowed),
-    listUsers = directory(env);
+    users = directory(env);
   const log = db.prepare(
     "INSERT INTO operations(ts,actor,action,detail,result) VALUES(unixepoch(),?,?,?,?)",
   );
@@ -155,15 +155,31 @@ export function build(env, call = agent, path = "/data/main.db") {
         idTokenExpected: true,
       },
     );
-    const sub = tokens.claims()?.sub;
+    const claims = tokens.claims();
+    const sub = claims?.sub;
     if (!members.current(sub)) {
       req.session.destroy(() => res.redirect("/?auth=denied"));
       return;
+    }
+    let name = logtoName(claims);
+    if (!claims.nickname && tokens.access_token) {
+      try {
+        const info = await oidc.fetchUserInfo(
+          await provider(),
+          tokens.access_token,
+          sub,
+        );
+        name = logtoName({ ...claims, ...info }) || name;
+      } catch {
+        // Profile data is optional. The verified ID token still identifies the user.
+        console.warn("无法获取 Logto 昵称，使用已有资料");
+      }
     }
     await new Promise((resolve, reject) =>
       req.session.regenerate((e) => (e ? reject(e) : resolve())),
     );
     req.session.user = sub;
+    req.session.logtoName = name;
     db.prepare("UPDATE members SET lastLogin=unixepoch() WHERE id=?").run(sub);
     req.session.deadline = Date.now() + 3600000;
     log.run(sub, "login", "", "成功");
@@ -180,9 +196,15 @@ export function build(env, call = agent, path = "/data/main.db") {
       if (role === "admin" || roles.includes(role)) return next();
       res.status(403).json({ error: "当前账号没有此操作权限" });
     };
-  app.get("/api/me", (req, res) =>
-    res.json({ user: req.session.user, ...members.current(req.session.user) }),
-  );
+  app.get("/api/me", async (req, res) => {
+    const id = req.session.user;
+    // Sessions issued before the upgrade have no OIDC profile attached.
+    const name =
+      req.session.logtoName || (await users.nameFor(id).catch(() => ""));
+    const member = valid(req.session);
+    if (!member) return res.status(401).json({ error: "请登录" });
+    res.json({ user: id, ...member, logtoName: name });
+  });
   app.post("/api/nickname", (req, res) => {
     const result = members.nickname(req.session.user, req.body.nickname);
     log.run(req.session.user, "nickname", "", "成功");
@@ -204,13 +226,13 @@ export function build(env, call = agent, path = "/data/main.db") {
   app.get("/api/directory", permit(), async (req, res) => {
     const page = Number(req.query.page || 1);
     if (!Number.isSafeInteger(page) || page < 1) throw Error("页码无效");
-    const users = await listUsers(page);
+    const entries = await users.list(page);
     if (
       !valid(req.session) ||
       members.current(req.session.user)?.role !== "admin"
     )
       return res.sendStatus(403);
-    res.json(users);
+    res.json(entries);
   });
   app.post("/api/role", permit(), (req, res) => {
     members.setRole(req.session.user, req.body.id, req.body.role, log);

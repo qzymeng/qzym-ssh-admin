@@ -15,6 +15,8 @@ import {
   Lock,
   Clock,
   User,
+  Switch,
+  TopRight,
 } from "@element-plus/icons-vue";
 import Members from "./Members.vue";
 import RecordingPolicy from "./RecordingPolicy.vue";
@@ -58,12 +60,17 @@ function visible(n: number) {
 }
 const profile = ref(false),
   nickname = ref("");
+const exitDialog = ref(false),
+  leaving = ref(false);
+const displayName = computed(
+  () => user.value?.nickname || user.value?.logtoName || "未设置昵称",
+);
 async function saveNickname() {
   try {
     const result = await api("nickname", { nickname: nickname.value });
     user.value.nickname = result.nickname;
     profile.value = false;
-    ElMessage.success("昵称已保存");
+    ElMessage.success(result.nickname ? "昵称已保存" : "已恢复默认显示");
   } catch (e: any) {
     ElMessage.error(e.message);
   }
@@ -124,6 +131,7 @@ const auth = new URLSearchParams(location.search).get("auth");
 const socket = io({ autoConnect: false, transports: ["websocket"] });
 const live = ref(false);
 function expired() {
+  exitDialog.value = false;
   profile.value = false;
   policy.value = null;
   page.value = 0;
@@ -202,12 +210,21 @@ onMounted(async () => {
   }
   ready.value = true;
 });
-async function logout(switchUser = false) {
+async function logout(mode: "local" | "shared" | "switch") {
+  if (leaving.value) return;
+  leaving.value = true;
   try {
     await api("logout", {});
     expired();
-    location.replace(switchUser ? "/auth/login?switch=1" : "/?auth=logout");
+    // The host-only qzym_session must be cleared by a top-level visit to qzym.top.
+    const destinations = {
+      local: "/?auth=logout",
+      shared: "https://qzym.top/auth/logout",
+      switch: "/auth/login?switch=1",
+    };
+    location.replace(destinations[mode]);
   } catch (e: any) {
+    leaving.value = false;
     ElMessage.error(e.message);
   }
 }
@@ -349,10 +366,32 @@ async function copy() {
             mobile = false;
           "
         >
-          <el-icon><User /></el-icon>{{ user.nickname || user.user }}
+          <el-icon><User /></el-icon>{{ displayName }}
         </button>
-        <button class="profile" @click="logout(true)">切换用户</button>
-        <button class="profile" @click="logout()">
+        <a
+          class="profile"
+          href="https://auth.qzym.top/account/security"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <el-icon><Lock /></el-icon>账号与安全<el-icon class="external"
+            ><TopRight
+          /></el-icon>
+        </a>
+        <button
+          class="profile"
+          title="仅切换 SSH 管理中心的用户"
+          @click="logout('switch')"
+        >
+          <el-icon><Switch /></el-icon>切换用户
+        </button>
+        <button
+          class="profile"
+          @click="
+            exitDialog = true;
+            mobile = false;
+          "
+        >
           <el-icon><SwitchButton /></el-icon>退出登录
         </button>
       </footer>
@@ -383,6 +422,7 @@ async function copy() {
         <Members
           v-if="page === 7 && admin"
           :me="user.user"
+          :my-name="displayName"
           :roles="roles"
         /><template v-else-if="data">
           <div class="line heading">
@@ -782,16 +822,37 @@ async function copy() {
         </template>
       </div>
     </main>
+    <el-dialog title="退出登录" width="min(92%,440px)" v-model="exitDialog">
+      <p>统一退出会同时结束当前浏览器在主站和共用主站登录的项目中的会话。</p>
+      <template #footer>
+        <el-button :disabled="leaving" @click="logout('local')"
+          >仅退出本站</el-button
+        >
+        <el-button type="primary" :loading="leaving" @click="logout('shared')"
+          >统一退出</el-button
+        >
+      </template>
+    </el-dialog>
     <el-dialog title="个人账号" width="min(92%,440px)" v-model="profile"
-      ><p>{{ roles[user.role] }} · {{ user.user }}</p>
+      ><p>
+        {{ roles[user.role] }} · Logto 昵称 {{ user.logtoName || "未设置" }}
+      </p>
       <el-form label-position="top" @submit.prevent="saveNickname"
         ><el-form-item label="项目昵称"
           ><el-input
             v-model="nickname"
             clearable
-            placeholder="留空显示 Logto 用户 ID"
+            placeholder="留空使用 Logto 昵称"
             maxlength="32" /></el-form-item
-        ><el-button type="primary" native-type="submit"
+        ><el-button
+          v-if="user.nickname || nickname"
+          @click="
+            nickname = '';
+            saveNickname();
+          "
+          >恢复默认</el-button
+        >
+        <el-button type="primary" native-type="submit"
           >保存昵称</el-button
         ></el-form
       ></el-dialog

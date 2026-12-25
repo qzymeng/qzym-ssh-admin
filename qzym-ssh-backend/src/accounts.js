@@ -1,6 +1,20 @@
 const roles = new Set(["admin", "operator", "auditor", "viewer", "disabled"]);
 const idPattern = /^[a-zA-Z0-9_-]{1,128}$/;
 
+// Logto exposes profile fields as claims in OIDC and under profile in its directory.
+export function logtoName(user) {
+  for (const value of [
+    user?.nickname,
+    user?.profile?.nickname,
+    user?.name,
+    user?.username,
+    user?.preferred_username,
+  ]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
 // The directory supplies identities only. Project roles never come from user metadata.
 export function directory(env, request = fetch) {
   const { ISSUER, M2M_ID, M2M_SECRET, M2M_SCOPE = "read:users" } = env;
@@ -27,7 +41,7 @@ export function directory(env, request = fetch) {
     }
     return response.json();
   }
-  return async function list(page) {
+  async function get(path) {
     if (!M2M_ID || !M2M_SECRET)
       throw Error(
         "尚未配置 Logto 机器应用。请在服务器项目目录运行 bash deploy.sh directory。",
@@ -51,20 +65,29 @@ export function directory(env, request = fetch) {
       expires =
         Date.now() + Math.max(0, Number(result.expires_in || 60) - 60) * 1000;
     }
-    const url = new URL("/api/users", ISSUER);
-    url.search = new URLSearchParams({ page: String(page), page_size: "50" });
-    const users = await read(url, {
+    return read(new URL(path, ISSUER), {
       headers: { Authorization: "Bearer " + token },
     });
+  }
+  async function list(page) {
+    const query = new URLSearchParams({ page: String(page), page_size: "50" });
+    const users = await get("/api/users?" + query);
     if (!Array.isArray(users)) throw Error("Logto 用户列表格式异常");
-    return users.map(({ id, name, username, primaryEmail, isSuspended }) => ({
-      id,
-      name,
-      username,
-      primaryEmail,
-      isSuspended,
+    return users.map((user) => ({
+      id: user.id,
+      name: user.name,
+      logtoName: logtoName(user),
+      username: user.username,
+      primaryEmail: user.primaryEmail,
+      isSuspended: user.isSuspended,
     }));
-  };
+  }
+  async function nameFor(id) {
+    if (!M2M_ID || !M2M_SECRET || !idPattern.test(id)) return "";
+    const user = await get("/api/users/" + encodeURIComponent(id));
+    return user.id === id ? logtoName(user) : "";
+  }
+  return { list, nameFor };
 }
 export function accounts(db, admins) {
   db.exec(

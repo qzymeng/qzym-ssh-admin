@@ -58,6 +58,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
           path: "/",
         },
         user,
+        logtoName: "原昵称",
         deadline,
       }),
     );
@@ -133,6 +134,10 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   );
   assert.equal((await post("nickname", { nickname: "甲" })).status, 200);
   assert.equal((await (await request("me")).json()).nickname, "甲");
+  assert.equal((await post("nickname", { nickname: " " })).status, 200);
+  const profile = await (await request("me")).json();
+  assert.equal(profile.nickname, "");
+  assert.equal(profile.logtoName, "原昵称");
   assert.equal((await post("logout", {})).status, 200);
   assert.equal((await request("me")).status, 401);
 });

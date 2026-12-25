@@ -90,6 +90,7 @@ footer {
   margin-top: auto;
 }
 .profile {
+  text-decoration: none;
   background: none;
   border: 0;
   display: flex;
@@ -102,6 +103,10 @@ footer {
   cursor: pointer;
   overflow-wrap: anywhere;
   width: 100%;
+}
+.profile .external {
+  margin-left: auto;
+  color: #92aec2;
 }
 .profile:hover {
   background: #203a4c;

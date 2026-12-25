@@ -2,7 +2,16 @@
 import { computed, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, date } from "./api";
-const props = defineProps<{ me: string; roles: Record<string, string> }>();
+const props = defineProps<{
+  me: string;
+  myName: string;
+  roles: Record<string, string>;
+}>();
+function memberName(row: any) {
+  return row.id === props.me
+    ? props.myName
+    : row.nickname || row.logtoName || row.name || row.username || "未设置昵称";
+}
 const local = ref<any[]>([]),
   remote = ref<any[]>([]),
   warning = ref(""),
@@ -25,7 +34,15 @@ const members = computed(() => {
   return [...map.values()].filter(
     (u) =>
       (!filter.value || filter.value === u.role) &&
-      [u.id, u.nickname, u.name, u.username, u.primaryEmail]
+      [
+        u.id,
+        u.nickname,
+        u.logtoName,
+        memberName(u),
+        u.name,
+        u.username,
+        u.primaryEmail,
+      ]
         .join(" ")
         .toLowerCase()
         .includes(query.value.trim().toLowerCase()),
@@ -60,7 +77,7 @@ async function change(row: any, role: string) {
   try {
     await ElMessageBox.confirm(
       "将 " +
-        (row.username || row.name || row.id) +
+        memberName(row) +
         "（" +
         row.id +
         "）设为「" +
@@ -84,7 +101,7 @@ async function change(row: any, role: string) {
 onMounted(load);
 </script>
 <template>
-  <h1 style="margin-bottom:20px">用户管理</h1>
+  <h1 style="margin-bottom: 20px">用户管理</h1>
   <section>
     <div class="line">
       <h3>Logto 用户 · {{ members.length }}</h3>
@@ -120,12 +137,10 @@ onMounted(load);
     <el-table :data="members.slice((page - 1) * 20, page * 20)">
       <el-table-column label="账号" min-width="165"
         ><template #default="{ row }">
-          <strong>{{
-            row.nickname || row.name || row.username || row.id
-          }}</strong>
+          <strong>{{ memberName(row) }}</strong>
           <el-tag v-if="row.id === me" size="small">自己</el-tag>
-          <div>
-            <small>{{ row.username || row.name }} · {{ row.id }}</small>
+          <div v-if="row.username && row.username !== memberName(row)">
+            <small>{{ row.username }}</small>
           </div></template
         ></el-table-column
       >
@@ -162,8 +177,7 @@ onMounted(load);
   <section>
     <h3>角色说明</h3>
     <p v-for="(v, k) in descriptions" :key="k">
-      <strong>{{ roles[k] }}</strong
-      >　{{ v }}
+      <strong>{{ roles[k] }}</strong>　{{ v }}
     </p>
   </section>
 </template>
