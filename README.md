@@ -8,6 +8,7 @@
 | `bash deploy.sh init` | 显式初始化，已部署时拒绝执行 |
 | `bash deploy.sh update` | 检查工作区并执行 git pull --ff-only 后发布 |
 | `bash deploy.sh publish` | 直接发布本地代码，适合手工上传或改配置后使用 |
+| `bash deploy.sh directory` | 配置 Logto 机器应用，重建后端容器以载入目录凭据 |
 | `bash deploy.sh start` | 启动已有服务 |
 | `bash deploy.sh status` | 检查 Compose 和 Agent |
 | `bash backup.sh` | 生成完整备份及 SHA-256 文件 |
@@ -21,7 +22,7 @@
 目标为单台 Ubuntu 24.04，使用 systemd、OpenSSH、Bash、Python 3.11+、Git、Docker Engine 和支持 up --wait 的 Compose V2。项目针对 1Panel V2.6.1 的静态网站和容器管理方式设计。没有面板也能使用自建 HTTPS 反向代理和独立站点目录。容器构建使用 Node 24，无需宿主机 Node。需要访问 Docker、npm、系统软件源和 Logto。
 
 1. 保留现有 SSH 连接和云控制台救援入口。首次接管已有 ai-readonly 账号前，用原脚本检查状态并结束旧授权，核实其 UID ≥ 1000、主目录 /home/ai-readonly、组权限、独立 sudoers 规则、公钥及后台任务。原 ai-access.sh 不会被覆盖。不要同时使用旧脚本授予权限，旧脚本不写入本项目租约。
-2. 在现有 Logto 新建 Traditional Web 应用，回调填 `https://ssh.qzym.top/auth/callback`。准备 issuer（通常以 /oidc 结束）、应用 ID、密钥、允许登录的用户 sub。建议在 Logto 强制 MFA。这里直接使用 OIDC，不依赖 qzym-auth-bridge。白名单内均为全权管理员。登录状态在当前子域名有效一小时，退出只销毁本地会话。Logto 侧禁用账号不会立即销毁现有会话，紧急撤权请同步移除 .env 的 ADMINS 并重新发布。
+2. 在现有 Logto 新建 Traditional Web 应用，回调填 `https://ssh.qzym.top/auth/callback`。准备 issuer（通常以 /oidc 结束）、应用 ID、密钥、允许登录的用户 sub。建议在 Logto 强制 MFA。这里直接使用 OIDC，不依赖 qzym-auth-bridge。首次创建成员表时，将 ADMINS 中的 ID 设为初始管理员。之后以管理库角色为准，修改 .env 不会重置成员权限。登录会话有效一小时，退出仅销毁本项目会话。Logto 侧禁用用户不会主动撤销已发放的项目会话，紧急撤权请在用户管理中同时设为禁止访问。
 3. 解析 ssh.qzym.top，在 1Panel 新建独立静态网站并开启 HTTPS，记下**宿主机实际网站根目录**。不可与项目目录互相包含。若已有首页，首次发布会要求输入域名确认接管，并保留 .runtime/original-index.html。脚本添加带哈希的 assets 文件，最后原子替换 index.html。保留其他站点文件。
 4. 使用 root 将代码克隆到独立目录，目录及上级不要给不可信用户写权限。下面的仓库地址需要替换为实际地址。若复制了源码压缩包，没有 Git 远程时用 publish 更新。
 
@@ -42,6 +43,17 @@ bash deploy.sh status
 - OpenResty 使用 1panel-network 桥接网络时，首装网络问题选 y，并把模板中两个上游都改成 qzym-ssh-backend:3000。后端重建后若代理仍缓存旧地址，请重新加载 OpenResty。只将可信容器加入同一网络。
 - 固定编排名 qzym-ssh，容器 qzym-ssh-backend，使用根目录 docker-compose.yml；桥接模式还要叠加 ops/panel-network.yml。脚本通过 Compose CLI 管理，不修改 1Panel 数据库。容器页可用于状态、日志、重启。外部编排是否可直接编辑取决于面板识别，避免在面板另建同名项目。日常更新走部署脚本。
 - SQLite 是文件数据库。管理页面的系统设置提供占用、策略和管理库检查。两个库不依赖 1Panel 数据库实例。可在面板计划任务使用 `cd /usr/code/qzym-ssh && bash backup.sh`，执行身份为 root，路径按实际修改。
+
+## 从旧白名单升级及用户管理
+
+已部署过的站点先运行 `bash backup.sh`，再运行 `bash deploy.sh`。旧版 ADMINS 中的所有 ID 首次升级时保留管理员权限。管理员可在「用户管理」搜索目录并选择角色。成员数据与昵称保存于 main.db，备份会包含这些记录。切换版本前请确认管理员能登录。回退旧版会重新使用旧白名单。
+
+浏览整个 Logto 租户需要在 Logto 控制台创建独立的 Machine-to-machine 应用，授予包含 Logto Management API 用户读取权限的机器角色。在项目根目录运行 `bash deploy.sh directory`，按提示填写机器应用 ID、密钥和权限范围。建议使用 read:users。旧版控制台若只有 all，该权限可管理整个租户，需要谨慎评估后显式输入，程序不会自动请求升权。默认使用自托管租户的资源标识 https://default.logto.app/api 。[Logto 机器应用文档](https://docs.logto.io/zh-CN/integrate-logto/interact-with-management-api)
+
+- 机器凭据仅放在服务器，使用独立应用，勿填入网页应用密钥。未配置或服务不可达时保留本地成员列表，普通登录不依赖目录服务。
+- 管理员拥有完整权限，不能调整自己的角色。运维员可查看概览和会话并断开非 root 会话。审计员可查看会话、录像和日志。观察员可查看概览与会话详情。其余用户默认禁止访问。修改角色后该成员需重新登录。
+- 点击侧栏昵称修改个人显示名称。切换用户会先结束本站会话，再请求 Logto 重新认证。项目不修改 Logto 用户资料。
+- 运行概览的登录趋势可选择近 1 小时、6 小时、24 小时、7 天、30 天或自定义起止时间，支持自动或指定统计间隔。按浏览器本地时间显示，查询含开始、不含结束。首尾统计段可能不完整。每次最多约 1500 个统计段，历史数据受保留策略影响，无事件的时段显示为零。上方统计始终为最近 24 小时。
 
 ## 部署影响与运行数据
 
@@ -66,7 +78,7 @@ bash deploy.sh status
 
 - 会话来源为 systemd-logind 标记为 sshd 或 sshd-session 的会话，详情显示关联终端进程。无 PAM、复用连接、转发、部分 SCP/SFTP 可能无法独立列出。按用户或 IP 过滤后可多选断开，root 需要再次确认。没有 Web SSH 输入功能。
 - `qzym-ai-access status`、`qzym-ai-access on 30`、`qzym-ai-access on-admin 15`、`qzym-ai-access off` 与页面共用 Agent。命令行默认 2880 分钟，页面默认 60 分钟，最长 7 天。到期检查约每 10 秒一次，开机补查，独立于 Web 和 Agent 主进程，chage 按日兜底。回收轮换并锁定密码、过期账号、结束用户进程、移出 sudo/docker。检查项仅供提示，未自动删除密钥、任务或用户文件。普通模式仍有文件写权限。sudo 能改动系统，回收不能撤销所有既往操作或已脱离用户的特权进程。
-- 全局录制默认关闭。开启后覆盖经过 /etc/profile.d 的新 SSH 交互式 Bash 登录，包括 root。使用 tlog journal 输出，默认不采集隐藏按键，终端已回显的文本仍可能含敏感数据。Bash 提示符钩子提供尽力而为的退出状态，可被用户覆盖。播放器按时序播放文本和窗口变化，支持倍速、定位、跟随最新。界面列出最近 300 条，单次回放上限约 30 万片段。二进制流、其他 Shell 和非交互式输出不保证回放。root 可干预本机记录。
+- 默认录制初始关闭。在系统设置中可为包括 root 在内的本机 Bash 账号选择跟随默认、单独开启、单独关闭。保存后对经过 /etc/profile.d 的新 SSH 交互式 Bash 登录生效，不影响已建立的终端。使用 tlog journal 输出，默认不采集隐藏按键，终端已回显的文本仍可能含敏感数据。Bash 提示符钩子提供尽力而为的退出状态，可被用户覆盖。播放器按时序播放文本和窗口变化，支持倍速、定位、跟随最新。界面列出最近 300 条。在线会话的实时旁观和历史录像默认以文本显示完整过程，按首次采集时间及片段偏移估算每行时间，输出约每秒追加，另有系统采集延迟。超长记录会占用浏览器内存。二进制流、其他 Shell 和非交互式输出不保证回放。root 可干预本机记录。
 - auditd 规则覆盖有登录 UID 的 64 位 execve/execveat 以及 /etc/ssh、/etc/sudoers 的写入或属性事件。可能包含本地登录活动。项目仅摘录程序、用户、终端和系统调用信息，无法从启动成功判断最终退出码，也不采集完整参数或文件内容差异。底层 auditd 原始日志可能包含参数。日志采集依赖常规 audit.log 格式，Agent 停机期间可能缺失。登录趋势来自 journald。
 - 审计库默认保留 30 天，目标上限 20480 MB，至少留 1024 MB，约每 30 秒清理。优先删除过期和较早结束的录像，仍不足时清理旧事件或暂停写入，可能短暂越限。此设置不管理系统 journal、audit.log、管理操作日志、历史版本、备份或镜像。请单独配置系统日志轮转和磁盘监控。
 

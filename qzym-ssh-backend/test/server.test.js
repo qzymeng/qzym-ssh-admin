@@ -62,7 +62,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
       }),
     );
   }
-  const request = (path, origin = env.ORIGIN) =>
+  const request = (path, origin = env.ORIGIN, body) =>
     fetch(url + "/api/" + path, {
       headers: {
         cookie,
@@ -70,7 +70,8 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
         "x-forwarded-proto": "https",
         "content-type": "application/json",
       },
-      method: path === "on" ? "POST" : "GET",
+      method: path === "on" || body ? "POST" : "GET",
+      body: JSON.stringify(body),
     });
   login("guest");
   assert.equal((await request("on")).status, 401);
@@ -106,4 +107,32 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.equal((await (await request("on")).json()).password, "no-log");
   assert.doesNotMatch(await (await request("operations")).text(), /no-log/);
   assert.equal(calls, 2);
+  const post = (path, body) => request(path, env.ORIGIN, body);
+  assert.equal(
+    (await post("role", { id: "admin", role: "disabled" })).status,
+    400,
+  );
+  assert.equal(
+    (await post("role", { id: "guest", role: "viewer" })).status,
+    200,
+  );
+  login("guest");
+  for (const path of [
+    "frames",
+    "history",
+    "members",
+    "directory",
+    "operations",
+    "on",
+  ]) {
+    assert.equal((await request(path)).status, 403);
+  }
+  assert.equal(
+    (await post("role", { id: "guest", role: "admin" })).status,
+    403,
+  );
+  assert.equal((await post("nickname", { nickname: "甲" })).status, 200);
+  assert.equal((await (await request("me")).json()).nickname, "甲");
+  assert.equal((await post("logout", {})).status, 200);
+  assert.equal((await request("me")).status, 401);
 });

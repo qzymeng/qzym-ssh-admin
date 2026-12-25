@@ -14,7 +14,10 @@ import {
   ArrowRight,
   Lock,
   Clock,
+  User,
 } from "@element-plus/icons-vue";
+import Members from "./Members.vue";
+import RecordingPolicy from "./RecordingPolicy.vue";
 import { io } from "socket.io-client";
 import { api, date, duration } from "./api";
 import { defineAsyncComponent } from "vue";
@@ -28,8 +31,43 @@ const menu = [
   "审计记录",
   "操作日志",
   "系统设置",
+  "用户管理",
 ];
-const icons = [Monitor, Connection, Key, VideoCamera, Files, Clock, Setting];
+const icons = [
+  Monitor,
+  Connection,
+  Key,
+  VideoCamera,
+  Files,
+  Clock,
+  Setting,
+  User,
+];
+const roles: Record<string, string> = {
+  admin: "管理员",
+  operator: "运维员",
+  auditor: "审计员",
+  viewer: "观察员",
+  disabled: "禁止访问",
+};
+const admin = computed(() => user.value?.role === "admin");
+const audit = computed(() => admin.value || user.value?.role === "auditor");
+const operate = computed(() => admin.value || user.value?.role === "operator");
+function visible(n: number) {
+  return n < 2 || admin.value || ([3, 4, 5].includes(n) && audit.value);
+}
+const profile = ref(false),
+  nickname = ref("");
+async function saveNickname() {
+  try {
+    const result = await api("nickname", { nickname: nickname.value });
+    user.value.nickname = result.nickname;
+    profile.value = false;
+    ElMessage.success("昵称已保存");
+  } catch (e: any) {
+    ElMessage.error(e.message);
+  }
+}
 const page = ref(0),
   user = ref<any>(),
   data = ref<any>(),
@@ -52,7 +90,7 @@ const minutes = ref(60),
   player = ref<any>(),
   policy = ref<any>(),
   now = ref(Date.now() / 1000);
-const lease = computed(() => data.value.account.lease),
+const lease = computed(() => data.value.account?.lease || {}),
   rows = computed(() =>
     data.value.sessions.filter((s: any) =>
       [s.user, s.ip, s.tty].join(" ").includes(filter.value),
@@ -68,6 +106,9 @@ const types: Record<string, string> = {
 };
 const actions: Record<string, string> = {
   login: "后台登录",
+  nickname: "设置昵称",
+  role: "变更权限",
+  logout: "退出登录",
   play: "查看录像",
   on: "普通授权",
   "on-admin": "管理员授权",
@@ -83,6 +124,9 @@ const auth = new URLSearchParams(location.search).get("auth");
 const socket = io({ autoConnect: false, transports: ["websocket"] });
 const live = ref(false);
 function expired() {
+  profile.value = false;
+  policy.value = null;
+  page.value = 0;
   user.value = null;
   data.value = null;
   secret.value = "";
@@ -99,7 +143,11 @@ async function refresh() {
     const result = await api("overview");
     if (!user.value) return;
     data.value = result;
-    if (!policy.value) policy.value = { ...result.policy };
+    if (!policy.value && result.policy)
+      policy.value = {
+        ...result.policy,
+        overrides: { ...result.policy.overrides },
+      };
     last.value = new Date().toLocaleTimeString();
     error.value = "";
   } catch (e: any) {
@@ -143,6 +191,7 @@ onMounted(async () => {
       .on("disconnect", () => (live.value = false))
       .on("tick", refresh)
       .on("changed", refresh)
+      .on("revoked", expired)
       .connect();
     setInterval(() => {
       if (!live.value && user.value) refresh();
@@ -153,10 +202,14 @@ onMounted(async () => {
   }
   ready.value = true;
 });
-async function logout() {
-  await api("logout", {});
-  expired();
-  location.href = "/";
+async function logout(switchUser = false) {
+  try {
+    await api("logout", {});
+    expired();
+    location.replace(switchUser ? "/auth/login?switch=1" : "/?auth=logout");
+  } catch (e: any) {
+    ElMessage.error(e.message);
+  }
 }
 async function act(op: string, extra: any = {}) {
   if (busy.value) return;
@@ -224,13 +277,13 @@ async function batch() {
 }
 function count(k: string) {
   return data.value.trends
-    .filter(
-      (r: any) => r.type === k && r.hour > Math.floor(now.value / 3600) - 24,
-    )
+    .filter((r: any) => r.type === k)
     .reduce((a: number, r: any) => a + r.count, 0);
 }
-function recording(id: string) {
-  return data.value.records.find((r: any) => r.sid === id && r.active);
+function recording(session: any) {
+  return data.value.records.find(
+    (r: any) => r.sid === session.id && r.user === session.user && r.active,
+  );
 }
 function bytes(n: number) {
   return (n / 1048576).toFixed(1) + " MB";
@@ -252,14 +305,16 @@ async function copy() {
       <p>
         {{
           error ||
-          (auth === "denied"
-            ? "当前账号没有管理权限"
-            : auth
-              ? "登录未完成，请检查认证配置或重新登录。"
-              : "使用统一身份验证后管理服务器会话和审计记录。")
+          (auth === "logout"
+            ? "已退出管理中心。登录时将重新验证身份。"
+            : auth === "denied"
+              ? "当前账号没有管理权限"
+              : auth
+                ? "登录未完成，请检查认证配置或重新登录。"
+                : "使用统一身份验证后管理服务器会话和审计记录。")
         }}
       </p>
-      <a href="/auth/login" v-if="ready"
+      <a :href="auth ? '/auth/login?switch=1' : '/auth/login'" v-if="ready"
         ><el-button size="large" type="primary" :icon="Lock"
           >通过 Logto 登录</el-button
         ></a
@@ -274,19 +329,32 @@ async function copy() {
       </div>
       <nav>
         <template v-for="(item, i) in menu" :key="item">
-          <small v-if="[0, 3, 6].includes(i)">{{
-            i === 0 ? "主机管理" : i === 3 ? "安全审计" : "配置"
-          }}</small>
-          <button :class="{ active: page === i }" @click="go(i)">
-            <el-icon><component :is="icons[i]" /></el-icon>{{ item }}
-          </button>
+          <template v-if="visible(i)"
+            ><small v-if="[0, 3, 6].includes(i)">{{
+              i === 0 ? "主机管理" : i === 3 ? "安全审计" : "配置"
+            }}</small>
+            <button :class="{ active: page === i }" @click="go(i)">
+              <el-icon><component :is="icons[i]" /></el-icon>{{ item }}
+            </button></template
+          >
         </template>
       </nav>
       <footer>
-        <small>管理员</small><code>{{ user.user }}</code
-        ><el-button text :icon="SwitchButton" @click="logout"
-          >退出管理中心</el-button
+        <small>{{ roles[user.role] }}</small>
+        <button
+          class="profile"
+          @click="
+            nickname = user.nickname || '';
+            profile = true;
+            mobile = false;
+          "
         >
+          <el-icon><User /></el-icon>{{ user.nickname || user.user }}
+        </button>
+        <button class="profile" @click="logout(true)">切换用户</button>
+        <button class="profile" @click="logout()">
+          <el-icon><SwitchButton /></el-icon>退出登录
+        </button>
       </footer>
     </aside>
     <main>
@@ -312,7 +380,11 @@ async function copy() {
           :title="error + '，数据可能已过期'"
           :closable="false"
         />
-        <template v-if="data">
+        <Members
+          v-if="page === 7 && admin"
+          :me="user.user"
+          :roles="roles"
+        /><template v-else-if="data">
           <div class="line heading">
             <h1>{{ menu[page] }}</h1>
             <el-tag :type="data.health.ssh === 'active' ? 'success' : 'warning'"
@@ -343,7 +415,15 @@ async function copy() {
                   在线会话: data.sessions.length,
                   登录成功: count('success'),
                   登录失败: count('failed'),
-                  正在录制: data.records.filter((r: any) => r.active).length,
+                  ...(audit
+                    ? {
+                        正在录制: data.records.filter((r: any) => r.active)
+                          .length,
+                      }
+                    : {
+                        在线账号: new Set(data.sessions.map((s: any) => s.user))
+                          .size,
+                      }),
                 }"
                 :key="k"
               >
@@ -353,12 +433,12 @@ async function copy() {
                 }}</span>
               </div>
             </section>
-            <div class="grid">
+            <div :class="{ grid: admin }">
               <section>
                 <h3>登录趋势</h3>
                 <Trend :rows="data.trends" />
               </section>
-              <section class="access">
+              <section v-if="admin" class="access">
                 <div class="line">
                   <h3>AI 临时授权</h3>
                   <span class="push"></span><el-icon><Key /></el-icon>
@@ -398,6 +478,7 @@ async function copy() {
                 /><el-button
                   type="danger"
                   plain
+                  v-if="operate"
                   :disabled="!selected.length"
                   @click="batch"
                   >断开所选</el-button
@@ -411,7 +492,8 @@ async function copy() {
               empty-text="当前无可识别的 SSH 会话"
             >
               <el-table-column
-                v-if="page === 1"
+                v-if="page === 1 && operate"
+                :selectable="(r: any) => admin || r.user !== 'root'"
                 reserve-selection
                 type="selection"
                 width="40"
@@ -430,18 +512,20 @@ async function copy() {
                 prop="start"
                 min-width="200"
               />
-              <el-table-column label="操作" width="180" fixed="right"
+              <el-table-column label="操作" width="205" fixed="right"
                 ><template #default="{ row }">
                   <el-button link type="primary" @click="details = row"
                     >详情</el-button
                   ><el-button
-                    v-if="recording(row.id)"
+                    v-if="recording(row)"
                     link
                     type="primary"
-                    @click="player = recording(row.id)"
-                    >旁观</el-button
+                    @click="player = recording(row)"
+                    >实时旁观</el-button
                   >
-                  <el-button
+                  <small v-if="audit && !recording(row)">未录制</small
+                  ><el-button
+                    v-if="admin || (operate && row.user !== 'root')"
                     link
                     type="danger"
                     @click="act('disconnect', { key: row.key, user: row.user })"
@@ -451,7 +535,7 @@ async function copy() {
               ></el-table
             >
           </section>
-          <div class="grid" v-if="page === 2">
+          <div class="grid" v-if="page === 2 && admin">
             <section>
               <h3>ai-readonly</h3>
               <p>托管授权 · {{ lease.mode || "未开启" }} {{ lease.note }}</p>
@@ -513,15 +597,17 @@ async function copy() {
               <p v-else>未找到账号</p>
             </section>
           </div>
-          <section v-if="page === 3">
+          <section v-if="page === 3 && audit">
             <h3>最近 300 条录像</h3>
             <p>
               当前策略 ·
               {{
-                data.policy.record
-                  ? "录制新登录的 Bash 终端（含 root）"
-                  : "未开启"
-              }}。仅保存终端输出，输出可能含敏感信息。
+                data.policy?.record
+                  ? "默认录制"
+                  : admin
+                    ? "默认不录制"
+                    : "按主机策略录制"
+              }}。账号例外优先。仅保存终端输出，输出可能含敏感信息。
             </p>
             <el-table :data="data.records"
               ><el-table-column label="用户" prop="user" /><el-table-column
@@ -638,17 +724,15 @@ async function copy() {
                 width="120"
             /></el-table>
           </section>
-          <div v-if="page === 6" class="grid">
+          <div v-if="page === 6 && admin" class="grid">
             <section>
               <h3>录制与自动清理</h3>
-              <p>
-                开启后包含 root，仅对新登录的交互式 Bash
-                会话生效。应事先告知使用者。
-              </p>
+              <p>默认规则包含 root。请事先告知使用者，录制不采集隐藏按键。</p>
               <el-form label-position="top"
-                ><el-form-item label="全局录制"
+                ><el-form-item label="默认录制新会话"
                   ><el-switch v-model="policy.record"
                 /></el-form-item>
+                <RecordingPolicy :policy="policy" :users="data.sshUsers" />
                 <el-form-item label="审计保留天数"
                   ><el-input-number v-model="policy.days" :min="1" :max="3650"
                 /></el-form-item>
@@ -672,7 +756,9 @@ async function copy() {
               <section>
                 <h3>本机服务</h3>
                 <p v-for="(v, k) in data.health" :key="k">{{ k }} · {{ v }}</p>
-                <p>管理员 · {{ user.admins.join("、") }}</p>
+                <el-button link type="primary" @click="go(7)"
+                  >管理用户权限 →</el-button
+                >
               </section>
               <section>
                 <h3>SQLite {{ data.database.version }}</h3>
@@ -696,6 +782,20 @@ async function copy() {
         </template>
       </div>
     </main>
+    <el-dialog title="个人账号" width="min(92%,440px)" v-model="profile"
+      ><p>{{ roles[user.role] }} · {{ user.user }}</p>
+      <el-form label-position="top" @submit.prevent="saveNickname"
+        ><el-form-item label="项目昵称"
+          ><el-input
+            v-model="nickname"
+            clearable
+            placeholder="留空显示 Logto 用户 ID"
+            maxlength="32" /></el-form-item
+        ><el-button type="primary" native-type="submit"
+          >保存昵称</el-button
+        ></el-form
+      ></el-dialog
+    >
     <el-dialog
       title="临时密码 · 关闭后无法再次查看"
       :model-value="!!secret"
@@ -721,7 +821,16 @@ async function copy() {
     >
     <el-dialog
       destroy-on-close
-      title="终端输出"
+      :title="
+        player
+          ? player.user +
+            ' · 会话 ' +
+            (player.sid || '—') +
+            ' · ' +
+            date(player.start)
+          : '终端输出'
+      "
+      top="5vh"
       :model-value="!!player"
       @close="player = null"
       width="min(96%,940px)"

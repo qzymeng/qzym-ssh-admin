@@ -18,7 +18,8 @@ OPT = Path("/opt/qzym-ssh")
 NAME = "qzym-ssh-backend"
 SCRIPT = BASE / "ops"
 KEYS = "ORIGIN ISSUER CLIENT_ID CLIENT_SECRET ADMINS SESSION_SECRET".split()
-HELP = """bash deploy.sh [init|update|publish|start|status]
+DIRECTORY_KEYS = ["M2M_ID", "M2M_SECRET", "M2M_SCOPE"]
+HELP = """bash deploy.sh [init|update|publish|start|status|directory]
 bash backup.sh
 bash restore.sh [--verify] [backups/file.tar.gz]
 首次运行自动初始化，以后默认快进更新。publish 不拉取代码。仅使用可信备份。"""
@@ -92,6 +93,15 @@ def load(path):
 
 
 def validate(env):
+    if any(env.get(k) for k in DIRECTORY_KEYS):
+        check(
+            all(
+                re.fullmatch(r"[a-zA-Z0-9._~+/=-]+", env.get(k, ""))
+                for k in DIRECTORY_KEYS[:2]
+            )
+            and env.get("M2M_SCOPE", "read:users") in ("read:users", "all"),
+            "请核对 Logto 机器应用配置",
+        )
     check(
         all(
             env.get(k) and re.fullmatch(r"[A-Za-z0-9./:_~,+=@%-]+", env[k])
@@ -128,7 +138,7 @@ def config():
         ISSUER=input("Logto issuer（含 /oidc）: ").strip().rstrip("/"),
         CLIENT_ID=input("应用 ID: ").strip(),
         CLIENT_SECRET=getpass.getpass("应用密钥: ").strip(),
-        ADMINS=input("允许的 Logto 用户 ID（逗号分隔）: ").strip(),
+        ADMINS=input("初始管理员 Logto 用户 ID（逗号分隔）: ").strip(),
     )
     if (
         out("docker", "network", "ls", "--format", "{{.Name}}")
@@ -202,9 +212,16 @@ def prepare():
     os.chmod(DATA, 0o700)
     os.chown(HOST / "socket", 0, uid)
     os.chmod(HOST / "socket", 0o750)
-    atomic(R / "backend.env", "".join(k + "=" + cfg[k] + "\n" for k in KEYS))
+    backend_env()
     if not LINK.is_symlink():
         LINK.symlink_to(HOST)
+
+
+def backend_env():
+    atomic(
+        R / "backend.env",
+        "".join(k + "=" + cfg[k] + "\n" for k in KEYS + DIRECTORY_KEYS if cfg.get(k)),
+    )
 
 
 def system():
@@ -510,7 +527,7 @@ def main(action, *args):
         return restore(Path(values[0]) if values else choose(), verify_only)
     if action == "backup":
         return backup()
-    check(mode in ("init", "publish", "start", "status"), HELP)
+    check(mode in ("init", "publish", "start", "status", "directory"), HELP)
     if mode == "init":
         check(not ACTIVE.exists(), "已部署，请执行 bash deploy.sh")
         check(
@@ -520,6 +537,19 @@ def main(action, *args):
         if not CONF.exists():
             config()
     cfg = load(CONF)
+    if mode == "directory":
+        check(ACTIVE.exists(), "请先完成部署")
+        cfg["M2M_ID"] = input("Logto 机器应用 ID: ").strip()
+        cfg["M2M_SECRET"] = getpass.getpass("机器应用密钥: ").strip()
+        cfg["M2M_SCOPE"] = (
+            input("Management API scope [read:users]: ").strip() or "read:users"
+        )
+        validate(cfg)
+        atomic(CONF, "".join(k + "=" + v + "\n" for k, v in cfg.items()))
+        backend_env()
+        return compose(
+            ACTIVE.read_text(), "up", "-d", "--no-build", "--force-recreate", "--wait"
+        )
     validate(cfg)
     if mode in ("start", "status"):
         release = ACTIVE.read_text()

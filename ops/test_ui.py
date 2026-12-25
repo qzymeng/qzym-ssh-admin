@@ -2,6 +2,7 @@
 
 from playwright.sync_api import sync_playwright
 import time
+from urllib.parse import urlparse, parse_qs
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from functools import partial
 from threading import Thread
@@ -21,6 +22,7 @@ host = dict(
         )
     ],
     account=dict(exists=True, lease={}, groups="ai-readonly"),
+    sshUsers=["root", "ai-readonly"],
     health=dict(ssh="active", journal="运行中", storage="正常"),
     policy=dict(record=False, mb=1024, days=30, reserve=128),
     database=dict(version="3", bytes=1024),
@@ -30,22 +32,51 @@ host = dict(
         dict(rec="test", sid="7", user="root", active=True, start=now, duration=3000)
     ],
     trends=[
-        dict(hour=now // 3600 - i, type=kind, count=(i * 13) % k + 1)
+        dict(
+            hour=now // 3600 - i,
+            type=kind,
+            count=(i * 569) % k if kind == "failed" else int(i % 3 == 0),
+        )
         for i in range(24)
-        for kind, k in [("success", 7), ("failed", 17)]
+        for kind, k in [("success", 7), ("failed", 2300)]
     ],
 )
 
 
 def route(r):
     name = r.request.url.split("?")[0].split("/")[-1]
+    if name == "trends":
+        q = parse_qs(urlparse(r.request.url).query)
+        a, b, step, offset = [
+            int(q[key][0]) for key in ("start", "end", "step", "offset")
+        ]
+        first = (a + offset) // step * step - offset
+        r.fulfill(
+            json=[
+                dict(
+                    bucket=t,
+                    type=k,
+                    count=(i * 569) % 2300 if k == "failed" else int(i % 3 == 0),
+                )
+                for i, t in enumerate(range(first, b, step))
+                for k in ("success", "failed")
+            ]
+        )
+        return
     r.fulfill(
         json={
-            "me": {"user": "fixture", "admins": ["fixture"]},
+            "me": {"user": "fixture", "role": "admin", "nickname": "测试用户"},
+            "members": [dict(id="fixture", role="admin", nickname="测试用户")],
+            "directory": [dict(id="other", name="测试成员")],
+            "nickname": {"nickname": "管理员甲"},
             "overview": host,
             "operations": [],
             "history": [],
-            "frames": [],
+            "frames": [
+                dict(id=1, pos=0, output="first\r\nsecond\r\n", timing=">7+2000>8")
+            ]
+            if "after=0" in r.request.url
+            else [],
         }.get(name, {})
     )
 
@@ -67,7 +98,25 @@ with (
         page.route("**/api/**", route)
         page.goto(f"http://127.0.0.1:{srv.server_port}/", wait_until="networkidle")
         page.get_by_text("配置授权", exact=False).first.wait_for(timeout=6000)
+        page.locator("canvas").first.wait_for(timeout=6000)
+        page.wait_for_timeout(450)
         page.screenshot(path=".play/ui-" + str(width) + ".png", full_page=True)
+        page.locator(".controls .el-select").first.click()
+        page.get_by_role("option", name="近 7 天", exact=True).click(timeout=4000)
+        page.locator(".controls .el-select").last.click()
+        page.get_by_role("option", name="每 12 小时", exact=True).click(timeout=4000)
+        page.get_by_text("· 每 12 小时 ·", exact=False).first.wait_for(timeout=4000)
+        page.locator(".controls .el-select").first.click()
+        page.get_by_role("option", name="自定义", exact=True).click(timeout=4000)
+        page.get_by_label("开始时间").fill("2026-12-01T09:00")
+        page.get_by_label("结束时间").fill("2026-12-03T09:00")
+        page.get_by_text("12/01 09:00", exact=False).first.wait_for(timeout=4000)
+        if width < 780:
+            page.locator(".mobile").click()
+        page.get_by_text("测试用户", exact=True).click()
+        page.get_by_placeholder("留空显示 Logto 用户 ID").fill("管理员甲")
+        page.get_by_text("保存昵称").click()
+        page.wait_for_timeout(450)
         for label in (
             "在线会话",
             "临时授权",
@@ -75,18 +124,27 @@ with (
             "审计记录",
             "操作日志",
             "系统设置",
+            "用户管理",
         ):
             if width < 780:
                 page.locator(".mobile").click()
             page.locator("nav button").filter(has_text=label).click()
-            page.locator("h1").filter(has_text=label).wait_for(timeout=3000)
+            if label == "用户管理":
+                page.get_by_text("测试成员").first.wait_for(timeout=3000)
+            else:
+                page.locator("h1").filter(has_text=label).wait_for(timeout=3000)
+            if label == "系统设置":
+                page.get_by_text("SSH 账号录制").first.wait_for(timeout=3000)
             if label == "在线会话":
                 page.get_by_text("详情", exact=True).first.click()
                 page.get_by_text("会话详情").wait_for()
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(450)
-            if label == "终端录像":
+            if label in ("在线会话", "终端录像"):
                 page.get_by_text("实时旁观", exact=True).first.click()
+                page.get_by_text("second", exact=True).wait_for(timeout=4000)
+                assert page.locator(".output time").count() == 2
+                page.get_by_text("终端回放", exact=True).click()
                 page.locator(".xterm").wait_for(timeout=5000)
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(450)

@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from "vue";
+import {
+  ref,
+  nextTick,
+  onMounted,
+  onBeforeUnmount,
+  shallowRef,
+  triggerRef,
+} from "vue";
+import { transcript, type Line } from "./transcript";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { api, duration } from "./api";
@@ -10,6 +18,23 @@ const props = defineProps<{ row: any }>(),
   limit = ref(1),
   rate = ref(1),
   error = ref("");
+const full = ref(true),
+  scroller = ref<HTMLElement>(),
+  follow = ref(!!props.row.active),
+  lines = shallowRef<Line[]>([]);
+const writeLine = transcript(props.row.start, lines.value);
+function newest() {
+  nextTick(() => {
+    if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight;
+  });
+}
+function toggle() {
+  full.value = !full.value;
+  if (!full.value) {
+    playing.value = true;
+    seek(props.row.active ? limit.value : 0);
+  } else if (follow.value) newest();
+}
 let rows: any[] = [],
   index = 0,
   timer: number,
@@ -25,6 +50,7 @@ function append(frame: any) {
     start = 0;
   function emit(output: string) {
     rows.push({ pos, output });
+    writeLine(output, pos);
     carry += output;
     for (const match of carry.matchAll(/\x1b\]133;D;(\d+)\x07/g))
       exits.value.push({ pos, rc: Number(match[1]) });
@@ -70,7 +96,7 @@ function render() {
 }
 function tick() {
   const now = performance.now();
-  if (playing.value) {
+  if (playing.value && !full.value) {
     pos.value = Math.min(limit.value, pos.value + (now - prev) * rate.value);
     render();
   }
@@ -83,13 +109,13 @@ async function load() {
     );
     if (closed) return;
     batch.forEach(append);
-    if (rows.length > 300000) {
-      error.value = "长录像已达到浏览器回放上限";
-      return;
+    if (batch.length) {
+      triggerRef(lines);
+      if (follow.value && full.value) newest();
     }
     limit.value = Math.max(1, rows.at(-1)?.pos || 0);
     if (batch.length === 100 || props.row.active)
-      poll = window.setTimeout(load, batch.length === 100 ? 10 : 1800);
+      poll = window.setTimeout(load, batch.length === 100 ? 10 : 1000);
   } catch (e: any) {
     error.value = e.message;
   }
@@ -107,31 +133,77 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div ref="box" class="terminal"></div>
-  <el-slider v-model="pos" :max="limit" :show-tooltip="false" @change="seek" />
-  <div class="line">
-    <el-button @click="playing = !playing">{{
-      playing ? "暂停" : "继续"
-    }}</el-button
-    ><el-button @click="seek(0)">重播</el-button>
-    <el-button
-      v-if="row.active"
-      @click="
-        seek(limit);
-        playing = true;
-      "
-      >跟到最新</el-button
+  <div class="line modes">
+    <el-button :type="full ? 'primary' : 'default'" @click="!full && toggle()"
+      >完整过程</el-button
     >
-    <code>{{ duration(pos / 1000) }} / {{ duration(limit / 1000) }}</code>
-    <el-select v-model="rate" style="width: 100px"
-      ><el-option
-        v-for="v in [0.5, 1, 2, 4, 8]"
-        :key="v"
-        :label="v + '×'"
-        :value="v"
-    /></el-select>
+    <el-button :type="!full ? 'primary' : 'default'" @click="full && toggle()"
+      >终端回放</el-button
+    >
+    <span class="push"></span>
+    <template v-if="full"
+      ><small>{{ lines.length }} 行</small>
+      <template v-if="row.active"
+        >跟随最新 <el-switch v-model="follow" @change="follow && newest()"
+      /></template>
+      <el-button link type="primary" @click="newest"
+        >到底部</el-button
+      ></template
+    >
   </div>
-  <p>{{ error || "只读回放 · 按终端输出片段计时" }}</p>
+  <div
+    v-show="full"
+    class="transcript"
+    ref="scroller"
+    @wheel="$event.deltaY < 0 && (follow = false)"
+    @touchmove="follow = false"
+  >
+    <div v-if="!lines.length" class="empty">
+      {{ row.active ? "等待终端输出…" : "暂无文本输出" }}
+    </div>
+    <div v-for="(line, i) in lines" :key="i" class="output">
+      <time>{{ line.time }}</time
+      ><span>{{ line.text }}</span>
+    </div>
+  </div>
+  <div v-show="!full">
+    <div ref="box" class="terminal"></div>
+    <el-slider
+      v-model="pos"
+      :max="limit"
+      :show-tooltip="false"
+      @change="seek"
+    />
+    <div class="line">
+      <el-button @click="playing = !playing">{{
+        playing ? "暂停" : "继续"
+      }}</el-button><el-button @click="seek(0)">重播</el-button>
+      <el-button
+        v-if="row.active"
+        @click="
+          seek(limit);
+          playing = true;
+        "
+        >跟到最新</el-button
+      >
+      <code>{{ duration(pos / 1000) }} / {{ duration(limit / 1000) }}</code>
+      <el-select v-model="rate" style="width: 100px"
+        ><el-option
+          v-for="v in [0.5, 1, 2, 4, 8]"
+          :key="v"
+          :label="v + '×'"
+          :value="v"
+      /></el-select>
+    </div>
+  </div>
+  <p>
+    {{
+      error ||
+      (full
+        ? "每行标注首次输出的本地时间。全屏程序可切换至终端回放。"
+        : "只读回放 · 按终端输出片段计时")
+    }}
+  </p>
   <div v-if="exits.length" style="max-height: 120px; overflow: auto">
     Bash 返回状态
     <el-button
@@ -139,8 +211,51 @@ onBeforeUnmount(() => {
       :key="i"
       link
       :type="mark.rc ? 'danger' : 'primary'"
-      @click="seek(mark.pos)"
+      @click="
+        full = false;
+        seek(mark.pos);
+      "
       >{{ duration(mark.pos / 1000) }} · {{ mark.rc }}</el-button
     >
   </div>
 </template>
+<style scoped>
+.modes {
+  margin-bottom: 14px;
+}
+.transcript {
+  background: #112333;
+  color: #e2eef4;
+  overflow: auto;
+  height: 55vh;
+  font:
+    14px/1.7 Consolas,
+    monospace;
+  padding: 14px 0;
+  border-radius: 8px;
+}
+.output {
+  display: grid;
+  grid-template-columns: 86px 1fr;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 24px;
+}
+.output:hover {
+  background: #19384a;
+}
+.output time {
+  color: #86cabb;
+  text-align: center;
+  border-right: 1px solid #345064;
+  font-size: 12px;
+  line-height: 24px;
+  user-select: none;
+}
+.output span,
+.empty {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  padding: 0 12px;
+}
+</style>

@@ -1,0 +1,131 @@
+const roles = new Set(["admin", "operator", "auditor", "viewer", "disabled"]);
+const idPattern = /^[a-zA-Z0-9_-]{1,128}$/;
+
+// The directory supplies identities only. Project roles never come from user metadata.
+export function directory(env, request = fetch) {
+  const { ISSUER, M2M_ID, M2M_SECRET, M2M_SCOPE = "read:users" } = env;
+  let token,
+    expires = 0;
+  async function read(url, options = {}) {
+    let response;
+    try {
+      response = await request(url, {
+        ...options,
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      throw Error("Logto 用户目录连接失败，请检查网络和 issuer");
+    }
+    if (!response.ok) {
+      expires = 0;
+      throw Error(
+        "Logto 用户目录请求失败（" +
+          response.status +
+          "），请核对机器应用凭据和 Management API 权限",
+      );
+    }
+    return response.json();
+  }
+  return async function list(page) {
+    if (!M2M_ID || !M2M_SECRET)
+      throw Error(
+        "尚未配置 Logto 机器应用。请在服务器项目目录运行 bash deploy.sh directory。",
+      );
+    if (Date.now() >= expires) {
+      const result = await read(ISSUER + "/token", {
+        method: "POST",
+        headers: {
+          Authorization:
+            "Basic " +
+            Buffer.from(M2M_ID + ":" + M2M_SECRET).toString("base64"),
+        },
+        body: new URLSearchParams({
+          grant_type: "client_credentials",
+          resource: "https://default.logto.app/api",
+          scope: M2M_SCOPE,
+        }),
+      });
+      if (!result.access_token) throw Error("Logto 未返回访问令牌");
+      token = result.access_token;
+      expires =
+        Date.now() + Math.max(0, Number(result.expires_in || 60) - 60) * 1000;
+    }
+    const url = new URL("/api/users", ISSUER);
+    url.search = new URLSearchParams({ page: String(page), page_size: "50" });
+    const users = await read(url, {
+      headers: { Authorization: "Bearer " + token },
+    });
+    if (!Array.isArray(users)) throw Error("Logto 用户列表格式异常");
+    return users.map(({ id, name, username, primaryEmail, isSuspended }) => ({
+      id,
+      name,
+      username,
+      primaryEmail,
+      isSuspended,
+    }));
+  };
+}
+export function accounts(db, admins) {
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, role TEXT NOT NULL, nickname TEXT NOT NULL DEFAULT '', lastLogin INTEGER);",
+  );
+  const lookup = db.prepare("SELECT * FROM members WHERE id=?");
+  const assign = db.prepare(
+    "INSERT INTO members(id,role) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET role=excluded.role",
+  );
+  if (!db.prepare("SELECT 1 FROM members LIMIT 1").get()) {
+    if (!admins.size || [...admins].some((id) => !idPattern.test(id)))
+      throw Error("请先配置有效的初始管理员 ID");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const id of admins) assign.run(id, "admin");
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  db.exec("PRAGMA user_version=2");
+  function current(id) {
+    if (!id) return;
+    const member = lookup.get(id);
+    if (member && member.role !== "disabled") return member;
+  }
+  return {
+    current,
+    list: () =>
+      db.prepare("SELECT * FROM members ORDER BY lastLogin DESC,id").all(),
+    nickname(id, value) {
+      if (
+        typeof value !== "string" ||
+        value.trim().length > 32 ||
+        /[\x00-\x1f\x7f]/.test(value)
+      )
+        throw Error("昵称限 32 字且不能含控制字符");
+      db.prepare("UPDATE members SET nickname=? WHERE id=?").run(
+        value.trim(),
+        id,
+      );
+      return current(id);
+    },
+    setRole(actor, id, role, log) {
+      if (typeof id !== "string" || !idPattern.test(id) || !roles.has(role))
+        throw Error("用户 ID 或角色无效");
+      if (actor === id) throw Error("不能更改自己的管理员权限");
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const previous = lookup.get(id)?.role || "disabled";
+        assign.run(id, role);
+        db.prepare(
+          "DELETE FROM sessions WHERE json_extract(body,'$.user')=?",
+        ).run(id);
+        log.run(actor, "role", JSON.stringify({ id, previous, role }), "成功");
+        db.exec("COMMIT");
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+  };
+}

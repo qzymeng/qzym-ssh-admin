@@ -28,15 +28,38 @@ def initialize():
         CREATE INDEX IF NOT EXISTS recordings ON frames(rec,id);
         CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY,value TEXT);
         """)
-        if policy(db)["record"]:
-            FLAG.touch(mode=0o644)
-        else:
-            FLAG.unlink(missing_ok=True)
+        publish_policy(policy(db))
+
+
+def ssh_users():
+    import pwd
+
+    return sorted({u.pw_name for u in pwd.getpwall() if u.pw_shell.endswith("/bash")})
+
+
+def publish_policy(p):
+    # A root-owned data file only. The login hook never evaluates policy text.
+    if not p["record"] and not any(p.get("overrides", {}).values()):
+        FLAG.unlink(missing_ok=True)
+        return
+    import pwd
+
+    lines = ["default=" + str(int(p["record"]))]
+    for name, enabled in p.get("overrides", {}).items():
+        try:
+            uid = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            continue
+        lines.append(str(uid) + "=" + str(int(enabled)))
+    tmp = FLAG.with_suffix(".new")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.chmod(0o644)
+    tmp.replace(FLAG)
 
 
 def policy(db):
     row = db.execute("SELECT value FROM state WHERE name='policy'").fetchone()
-    return json.loads(row[0]) if row else DEFAULT.copy()
+    return {"overrides": {}, **(json.loads(row[0]) if row else DEFAULT)}
 
 
 def event(db, ts, kind, user, detail, source=None):
@@ -60,13 +83,20 @@ def journal(db, j):
         import pwd
 
         user = pwd.getpwuid(int(j["_UID"])).pw_name
+        sid = j.get("_SYSTEMD_SESSION", "")
+        if not sid:
+            scope = re.search(
+                r"/session-([a-zA-Z0-9]+)\.scope", j.get("_SYSTEMD_CGROUP", "")
+            )
+            if scope:
+                sid = scope[1]
         db.execute(
             "INSERT OR IGNORE INTO frames(ts,rec,user,sid,pid,pos,output,source,timing) VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 t,
                 j["_UID"] + "-" + rec,
                 user,
-                j.get("_SYSTEMD_SESSION", ""),
+                sid,
                 j["_PID"],
                 int(data["pos"]),
                 str(data.get("out_txt", "")),
@@ -225,6 +255,29 @@ def cleaner():
 
 def dispatch(op, d):
     with connect() as db:
+        if op == "trends":
+            start, end, step, offset = (
+                int(d.get(k, 0)) for k in ("start", "end", "step", "offset")
+            )
+            if not (
+                0 <= start < end <= 253402300799
+                and -86400 <= offset <= 86400
+                and step
+                in (60, 300, 900, 1800, 3600, 10800, 21600, 43200, 86400, 604800)
+                and end - start <= step * 1500
+            ):
+                raise ValueError("时间范围或间隔无效，请选择更大的间隔")
+            return [
+                dict(row)
+                for row in db.execute(
+                    """
+                SELECT (ts+?)/?*?-? AS bucket,type,count(*) AS count
+                FROM events WHERE type IN ('success','failed') AND ts>=? AND ts<?
+                GROUP BY bucket,type ORDER BY bucket
+                """,
+                    (offset, step, step, offset, start, end),
+                )
+            ]
         if op == "overview":
             rows = [
                 dict(r, active=active(r["pid"]))
@@ -235,6 +288,7 @@ def dispatch(op, d):
             return dict(
                 account=status(),
                 sessions=sessions(),
+                sshUsers=ssh_users(),
                 records=rows,
                 policy=policy(db),
                 health=dict(
@@ -274,7 +328,7 @@ def dispatch(op, d):
             return [
                 dict(r)
                 for r in db.execute(
-                    "SELECT id,pos,output,timing FROM frames WHERE rec=? AND id>? ORDER BY id LIMIT 100",
+                    "SELECT id,ts,pos,output,timing FROM frames WHERE rec=? AND id>? ORDER BY id LIMIT 100",
                     (d["rec"], int(d.get("after", 0))),
                 )
             ]
@@ -289,13 +343,18 @@ def dispatch(op, d):
                 if type(d[key]) != int or not low <= d[key] <= high:
                     raise ValueError("策略超出范围")
             p = {k: d[k] for k in DEFAULT}
+            overrides = d.get("overrides", policy(db)["overrides"])
+            users = set(ssh_users()) | set(policy(db)["overrides"])
+            if not isinstance(overrides, dict) or any(
+                name not in users or type(value) != bool
+                for name, value in overrides.items()
+            ):
+                raise ValueError("SSH 账号或录制配置无效")
+            p["overrides"] = overrides
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES('policy',?)", (json.dumps(p),)
             )
-            if p["record"]:
-                FLAG.touch(mode=0o644)
-            else:
-                FLAG.unlink(missing_ok=True)
+            publish_policy(p)
             return p
         if op == "clean":
             cleanup(db)

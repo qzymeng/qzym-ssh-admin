@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import net from "node:net";
 import { Server } from "socket.io";
 import { pathToFileURL } from "node:url";
+import { accounts, directory } from "./accounts.js";
 
 export function agent(op, data) {
   return new Promise((resolve, reject) => {
@@ -55,8 +56,10 @@ export function build(env, call = agent, path = "/data/main.db") {
   );
   const db = new DatabaseSync(path);
   db.exec(
-    "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, action TEXT, detail TEXT, result TEXT); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, expires INTEGER, body TEXT); PRAGMA user_version=1;",
+    "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, action TEXT, detail TEXT, result TEXT); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, expires INTEGER, body TEXT);",
   );
+  const members = accounts(db, allowed),
+    listUsers = directory(env);
   const log = db.prepare(
     "INSERT INTO operations(ts,actor,action,detail,result) VALUES(unixepoch(),?,?,?,?)",
   );
@@ -129,6 +132,7 @@ export function build(env, call = agent, path = "/data/main.db") {
       oidc.buildAuthorizationUrl(p, {
         redirect_uri: callback,
         scope: "openid profile",
+        ...(req.query.switch === "1" ? { prompt: "login" } : {}),
         state,
         nonce,
         code_challenge: await oidc.calculatePKCECodeChallenge(verifier),
@@ -152,44 +156,102 @@ export function build(env, call = agent, path = "/data/main.db") {
       },
     );
     const sub = tokens.claims()?.sub;
-    if (!allowed.has(sub)) return res.redirect("/?auth=denied");
+    if (!members.current(sub)) {
+      req.session.destroy(() => res.redirect("/?auth=denied"));
+      return;
+    }
     await new Promise((resolve, reject) =>
       req.session.regenerate((e) => (e ? reject(e) : resolve())),
     );
     req.session.user = sub;
+    db.prepare("UPDATE members SET lastLogin=unixepoch() WHERE id=?").run(sub);
     req.session.deadline = Date.now() + 3600000;
     log.run(sub, "login", "", "成功");
     res.redirect("/");
   });
-  const valid = (s) => allowed.has(s?.user) && s?.deadline > Date.now();
+  const valid = (s) => s?.deadline > Date.now() && members.current(s.user);
   app.use("/api", (req, res, next) =>
     valid(req.session) ? next() : res.status(401).json({ error: "请登录" }),
   );
+  const permit =
+    (...roles) =>
+    (req, res, next) => {
+      const role = members.current(req.session.user)?.role;
+      if (role === "admin" || roles.includes(role)) return next();
+      res.status(403).json({ error: "当前账号没有此操作权限" });
+    };
   app.get("/api/me", (req, res) =>
-    res.json({ user: req.session.user, admins: [...allowed] }),
+    res.json({ user: req.session.user, ...members.current(req.session.user) }),
   );
-  app.post("/api/logout", (req, res) =>
-    req.session.destroy(() => res.json({ ok: true })),
-  );
-  app.get("/api/operations", (req, res) =>
+  app.post("/api/nickname", (req, res) => {
+    const result = members.nickname(req.session.user, req.body.nickname);
+    log.run(req.session.user, "nickname", "", "成功");
+    res.json(result);
+  });
+  app.post("/api/logout", (req, res) => {
+    log.run(req.session.user, "logout", "", "成功");
+    req.session.destroy(() => {
+      res.clearCookie("__Host-qzym-ssh", {
+        secure: true,
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+      });
+      res.json({ ok: true });
+    });
+  });
+  app.get("/api/members", permit(), (req, res) => res.json(members.list()));
+  app.get("/api/directory", permit(), async (req, res) => {
+    const page = Number(req.query.page || 1);
+    if (!Number.isSafeInteger(page) || page < 1) throw Error("页码无效");
+    const users = await listUsers(page);
+    if (
+      !valid(req.session) ||
+      members.current(req.session.user)?.role !== "admin"
+    )
+      return res.sendStatus(403);
+    res.json(users);
+  });
+  app.post("/api/role", permit(), (req, res) => {
+    members.setRole(req.session.user, req.body.id, req.body.role, log);
+    for (const s of io.sockets.sockets.values())
+      if (s.request.session.user === req.body.id) {
+        s.emit("revoked");
+        s.disconnect(true);
+      }
+    res.json({ ok: true });
+  });
+  app.get("/api/operations", permit("auditor"), (req, res) =>
     res.json(
       db.prepare("SELECT * FROM operations ORDER BY id DESC LIMIT 500").all(),
     ),
   );
-  for (const op of ["overview", "history", "frames"]) {
-    app.get("/api/" + op, async (req, res) => {
+  for (const op of ["overview", "history", "frames", "trends"]) {
+    const guard =
+      op === "overview" || op === "trends"
+        ? permit("operator", "auditor", "viewer")
+        : permit("auditor");
+    app.get("/api/" + op, guard, async (req, res) => {
       if (op === "frames" && !Number(req.query.after))
         log.run(req.session.user, "play", String(req.query.rec), "已请求");
       const data = await call(op, req.query);
-      if (op === "overview")
-        data.database = {
-          version: db.prepare("SELECT sqlite_version() v").get().v,
-          bytes: db
-            .prepare(
-              "SELECT page_count*page_size b FROM pragma_page_count(),pragma_page_size()",
-            )
-            .get().b,
-        };
+      if (op === "overview") {
+        const role = members.current(req.session.user)?.role;
+        if (role !== "admin") {
+          delete data.account;
+          delete data.sshUsers;
+          delete data.policy;
+          if (role !== "auditor") data.records = [];
+        } else
+          data.database = {
+            version: db.prepare("SELECT sqlite_version() v").get().v,
+            bytes: db
+              .prepare(
+                "SELECT page_count*page_size b FROM pragma_page_count(),pragma_page_size()",
+              )
+              .get().b,
+          };
+      }
       res.json(data);
     });
   }
@@ -204,31 +266,51 @@ export function build(env, call = agent, path = "/data/main.db") {
     "policy",
     "check",
   ]) {
-    app.post("/api/" + op, async (req, res) => {
-      const { key, minutes, note, days, mb, reserve, record } = req.body;
-      const { lastInsertRowid } = log.run(
-        req.session.user,
-        op,
-        JSON.stringify({ key, minutes, note, days, mb, reserve, record }),
-        "待核实",
-      );
-      const mark = (result) =>
-        db
-          .prepare("UPDATE operations SET result=? WHERE id=?")
-          .run(result, lastInsertRowid);
-      try {
-        const data =
-          op === "check"
-            ? db.prepare("PRAGMA quick_check").get()
-            : await call(op, req.body);
-        mark("成功");
-        io.emit("changed");
-        res.json(data);
-      } catch (e) {
-        mark("失败或未确认");
-        throw e;
-      }
-    });
+    app.post(
+      "/api/" + op,
+      op === "disconnect" ? permit("operator") : permit(),
+      async (req, res) => {
+        if (
+          op === "disconnect" &&
+          members.current(req.session.user).role !== "admin"
+        ) {
+          // The agent checks the real session owner, independent of the request's user field.
+          req.body.confirm = "";
+        }
+        const { key, minutes, note, days, mb, reserve, record } = req.body;
+        const { lastInsertRowid } = log.run(
+          req.session.user,
+          op,
+          JSON.stringify({
+            key,
+            minutes,
+            note,
+            days,
+            mb,
+            reserve,
+            record,
+            overrides: req.body.overrides,
+          }),
+          "待核实",
+        );
+        const mark = (result) =>
+          db
+            .prepare("UPDATE operations SET result=? WHERE id=?")
+            .run(result, lastInsertRowid);
+        try {
+          const data =
+            op === "check"
+              ? db.prepare("PRAGMA quick_check").get()
+              : await call(op, req.body);
+          mark("成功");
+          io.emit("changed");
+          res.json(data);
+        } catch (e) {
+          mark("失败或未确认");
+          throw e;
+        }
+      },
+    );
   }
   app.use((err, req, res, next) => {
     console.error(req.path, err.name, err.code || "");

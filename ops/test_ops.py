@@ -111,6 +111,33 @@ class Agent(unittest.TestCase):
             agent.dispatch("policy", dict(agent.DEFAULT, days=-1))
         agent.dispatch("policy", dict(agent.DEFAULT, record=True))
         self.assertTrue(agent.FLAG.is_file())
+        agent.dispatch("policy", dict(agent.DEFAULT, overrides={"root": True}))
+        self.assertEqual(agent.FLAG.read_text(), "default=0\n0=1\n")
+        agent.dispatch(
+            "policy", dict(agent.DEFAULT, record=True, overrides={"root": False})
+        )
+        self.assertEqual(agent.FLAG.read_text(), "default=1\n0=0\n")
+        with self.assertRaises(ValueError):
+            agent.dispatch(
+                "policy", dict(agent.DEFAULT, overrides={"not/a/user": True})
+            )
+
+    def test_trends(self):
+        with agent.connect() as db:
+            for stamp in [59, 60, 89, 90, 119, 120]:
+                agent.event(db, stamp, "success", "test", "")
+            agent.event(db, 100, "failed", "test", "")
+        self.assertEqual(
+            agent.dispatch("trends", dict(start=60, end=120, step=60, offset=30)),
+            [
+                dict(bucket=30, type="success", count=2),
+                dict(bucket=90, type="failed", count=1),
+                dict(bucket=90, type="success", count=2),
+            ],
+        )
+        for step in [0, 61, 60]:
+            with self.assertRaises(ValueError):
+                agent.dispatch("trends", dict(start=60, end=999999, step=step))
 
     def test_tlog(self):
         with agent.connect() as db:
