@@ -9,6 +9,7 @@ import { Server } from "socket.io";
 import { pathToFileURL } from "node:url";
 import { accounts, directory, logtoName } from "./accounts.js";
 import { exportRecording } from "./export.js";
+import { catalog } from "./roles.js";
 
 export function agent(op, data) {
   return new Promise((resolve, reject) => {
@@ -190,11 +191,12 @@ export function build(env, call = agent, path = "/data/main.db") {
   app.use("/api", (req, res, next) =>
     valid(req.session) ? next() : res.status(401).json({ error: "请登录" }),
   );
+  const can = (session, key) => valid(session)?.permissions?.includes(key);
   const permit =
-    (...roles) =>
+    (...keys) =>
     (req, res, next) => {
-      const role = members.current(req.session.user)?.role;
-      if (role === "admin" || roles.includes(role)) return next();
+      const permissions = valid(req.session)?.permissions;
+      if (keys.some((key) => permissions?.includes(key))) return next();
       res.status(403).json({ error: "当前账号没有此操作权限" });
     };
   app.get("/api/me", async (req, res) => {
@@ -223,20 +225,37 @@ export function build(env, call = agent, path = "/data/main.db") {
       res.json({ ok: true });
     });
   });
-  app.get("/api/members", permit(), (req, res) => res.json(members.list()));
-  app.get("/api/directory", permit(), async (req, res) => {
+  app.get("/api/members", permit("members"), (req, res) =>
+    res.json(members.list()),
+  );
+  app.get("/api/roles", permit("members"), (req, res) =>
+    res.json({ catalog, roles: members.roles(req.session.user) }),
+  );
+  app.post("/api/roles", permit("manage"), (req, res) => {
+    const id = members.saveRole(req.session.user, req.body, log);
+    res.json({ id, roles: members.roles(req.session.user) });
+    for (const s of io.sockets.sockets.values()) {
+      if (members.current(s.request.session.user)?.role === id) {
+        s.emit("revoked");
+        s.disconnect(true);
+      }
+    }
+  });
+  app.get("/api/directory", permit("members"), async (req, res) => {
     const page = Number(req.query.page || 1);
     if (!Number.isSafeInteger(page) || page < 1) throw Error("页码无效");
     const entries = await users.list(page);
-    if (
-      !valid(req.session) ||
-      members.current(req.session.user)?.role !== "admin"
-    )
-      return res.sendStatus(403);
+    if (!can(req.session, "members")) return res.sendStatus(403);
     res.json(entries);
   });
-  app.post("/api/role", permit(), (req, res) => {
-    members.setRole(req.session.user, req.body.id, req.body.role, log);
+  app.post("/api/role", permit("assign"), (req, res) => {
+    members.setRole(
+      req.session.user,
+      req.body.id,
+      req.body.role,
+      log,
+      req.body.revision,
+    );
     for (const s of io.sockets.sockets.values())
       if (s.request.session.user === req.body.id) {
         s.emit("revoked");
@@ -244,32 +263,42 @@ export function build(env, call = agent, path = "/data/main.db") {
       }
     res.json({ ok: true });
   });
-  app.post("/api/export", permit("auditor"), (req, res) =>
+  app.post("/api/export", permit("export"), (req, res) =>
     exportRecording(req, res, call, db, log, valid),
   );
-  app.get("/api/operations", permit("auditor"), (req, res) =>
+  app.get("/api/operations", permit("operations"), (req, res) =>
     res.json(
       db.prepare("SELECT * FROM operations ORDER BY id DESC LIMIT 500").all(),
     ),
   );
   for (const op of ["overview", "history", "frames", "trends"]) {
-    const guard =
-      op === "overview" || op === "trends"
-        ? permit("operator", "auditor", "viewer")
-        : permit("auditor");
+    const required =
+      op === "overview"
+        ? ["overview", "sessions", "access", "frames", "settings"]
+        : [op === "trends" ? "overview" : op];
+    const guard = permit(...required);
     app.get("/api/" + op, guard, async (req, res) => {
       if (op === "frames" && !Number(req.query.after))
         log.run(req.session.user, "play", String(req.query.rec), "已请求");
       const data = await call(op, req.query);
+      const rights = valid(req.session)?.permissions;
+      const has = (key) => rights?.includes(key);
+      if (!required.some(has)) return res.sendStatus(403);
       if (op === "overview") {
-        const role = members.current(req.session.user)?.role;
-        if (role !== "admin") {
-          delete data.account;
-          delete data.sshUsers;
-          delete data.policy;
-          if (role !== "auditor") data.records = [];
-        } else
-          data.database = {
+        const result = {};
+        if (has("overview")) {
+          result.trends = data.trends;
+          result.sessionCount = data.sessions?.length ?? 0;
+          result.onlineUsers = new Set(data.sessions?.map((s) => s.user)).size;
+        }
+        if (has("overview") || has("settings")) result.health = data.health;
+        if (has("sessions")) result.sessions = data.sessions;
+        if (has("frames")) result.records = data.records;
+        if (has("access")) result.account = data.account;
+        if (has("settings")) {
+          for (const key of ["policy", "sshUsers", "bytes", "free"])
+            result[key] = data[key];
+          result.database = {
             version: db.prepare("SELECT sqlite_version() v").get().v,
             bytes: db
               .prepare(
@@ -277,6 +306,8 @@ export function build(env, call = agent, path = "/data/main.db") {
               )
               .get().b,
           };
+        }
+        return res.json(result);
       }
       res.json(data);
     });
@@ -292,51 +323,47 @@ export function build(env, call = agent, path = "/data/main.db") {
     "policy",
     "check",
   ]) {
-    app.post(
-      "/api/" + op,
-      op === "disconnect" ? permit("operator") : permit(),
-      async (req, res) => {
-        if (
-          op === "disconnect" &&
-          members.current(req.session.user).role !== "admin"
-        ) {
-          // The agent checks the real session owner, independent of the request's user field.
-          req.body.confirm = "";
-        }
-        const { key, minutes, note, days, mb, reserve, record } = req.body;
-        const { lastInsertRowid } = log.run(
-          req.session.user,
-          op,
-          JSON.stringify({
-            key,
-            minutes,
-            note,
-            days,
-            mb,
-            reserve,
-            record,
-            overrides: req.body.overrides,
-          }),
-          "待核实",
-        );
-        const mark = (result) =>
-          db
-            .prepare("UPDATE operations SET result=? WHERE id=?")
-            .run(result, lastInsertRowid);
-        try {
-          const data =
-            op === "check"
-              ? db.prepare("PRAGMA quick_check").get()
-              : await call(op, req.body);
-          mark("成功");
-          io.emit("changed");
-          res.json(data);
-        } catch (e) {
-          mark("失败或未确认");
-          throw e;
-        }
-      },
-    );
+    app.post("/api/" + op, permit(op), async (req, res) => {
+      if (op === "disconnect" && !can(req.session, "root")) {
+        if (req.body.confirm === "root")
+          return res.status(403).json({ error: "没有断开 root 会话的权限" });
+        req.body.confirm = "";
+      }
+      if (op === "reset" || op === "extend")
+        req.body.allowAdmin = can(req.session, "on-admin");
+      const { key, minutes, note, days, mb, reserve, record } = req.body;
+      const { lastInsertRowid } = log.run(
+        req.session.user,
+        op,
+        JSON.stringify({
+          key,
+          minutes,
+          note,
+          days,
+          mb,
+          reserve,
+          record,
+          overrides: req.body.overrides,
+        }),
+        "待核实",
+      );
+      const mark = (result) =>
+        db
+          .prepare("UPDATE operations SET result=? WHERE id=?")
+          .run(result, lastInsertRowid);
+      try {
+        const data =
+          op === "check"
+            ? db.prepare("PRAGMA quick_check").get()
+            : await call(op, req.body);
+        mark("成功");
+        io.emit("changed");
+        res.json(data);
+      } catch (e) {
+        mark("失败或未确认");
+        throw e;
+      }
+    });
   }
   app.use((err, req, res, next) => {
     console.error(req.path, err.name, err.code || "");

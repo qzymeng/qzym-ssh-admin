@@ -3,6 +3,92 @@ import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import test from "node:test";
 
+test("delegates can assign only roles within their rights and cannot demote managers", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE sessions(body TEXT)");
+  const api = accounts(db, new Set(["owner"]));
+  const log = { run() {} };
+  const role = api.saveRole(
+    "owner",
+    {
+      name: "值班组长",
+      permissions: ["members", "assign", "overview", "sessions"],
+    },
+    log,
+  );
+  api.setRole("owner", "delegate", role, log);
+  assert.deepEqual(
+    api
+      .roles("delegate")
+      .filter((r) => r.assignable)
+      .map((r) => r.id),
+    ["viewer", role],
+  );
+  api.setRole("delegate", "other", "viewer", log);
+  assert.throws(() => api.setRole("delegate", "owner", "disabled", log));
+  assert.throws(() => api.setRole("delegate", "other", "operator", log));
+  assert.throws(() => api.setRole("delegate", "other", "viewer", log, 123));
+  assert.throws(() =>
+    api.saveRole("delegate", { name: "提权", permissions: ["settings"] }, log),
+  );
+  api.setRole("delegate", "other", "disabled", log);
+  assert.equal(api.current("other"), undefined);
+  db.close();
+});
+
+test("migrate existing members, edit roles, reject unsafe changes and revoke affected sessions", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(
+    "CREATE TABLE sessions(body TEXT); CREATE TABLE members(id TEXT PRIMARY KEY,role TEXT,nickname TEXT DEFAULT '',lastLogin INTEGER); INSERT INTO members(id,role) VALUES ('owner','admin'),('guest','viewer')",
+  );
+  const initial = accounts(db, new Set(["other"]));
+  const events = [];
+  const log = {
+    run(...args) {
+      events.push(args);
+    },
+  };
+  const save = (body) => initial.saveRole("owner", body, log);
+  const read = (id) => initial.roles().find((r) => r.id === id);
+  assert.deepEqual(initial.current("guest").permissions, [
+    "overview",
+    "sessions",
+  ]);
+  assert.throws(() => save({ ...read("viewer"), remove: true }));
+  for (const permissions of [
+    [],
+    ["unknown"],
+    ["export"],
+    ["manage"],
+    ["sessions", "root"],
+  ])
+    assert.throws(() => save({ name: "错误", permissions }));
+  const id = save({ name: "夜间巡检", permissions: ["history"] });
+  assert.throws(() => save({ name: " 夜间巡检 ", permissions: ["overview"] }));
+  initial.setRole("owner", "guest", id, log);
+  const old = read(id);
+  assert.equal(old.count, 1);
+  assert.throws(() => save({ ...old, remove: true }));
+  for (const user of ["guest", "owner"])
+    db.prepare("INSERT INTO sessions VALUES(?)").run(JSON.stringify({ user }));
+  save({ ...old, name: "值班", permissions: ["frames", "export"] });
+  assert.throws(() => save(old));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sessions").get().n, 1);
+  const again = accounts(db, new Set(["other"]));
+  assert.equal(again.current("guest").roleName, "值班");
+  assert.deepEqual(again.current("guest").permissions, ["frames", "export"]);
+  save({ ...read("viewer"), permissions: ["history"] });
+  again.setRole("owner", "guest", "viewer", log);
+  assert.deepEqual(accounts(db, new Set()).current("guest").permissions, [
+    "history",
+  ]);
+  save({ ...read(id), remove: true });
+  assert.equal(read(id), undefined);
+  assert.throws(() => again.setRole("owner", "guest", id, log));
+  assert.ok(events.some((e) => e[1] === "permissions"));
+  db.close();
+});
+
 test("first boot imports admins only once and role changes revoke target sessions", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE sessions(body TEXT)");

@@ -204,6 +204,16 @@ class Agent(unittest.TestCase):
                 access.manage("on", {"minutes": 0})
             with self.assertRaises(ValueError):
                 access.manage("reset", {})
+            access.write(
+                access.LEASE, {"mode": "on-admin", "until": agent.time.time() + 100}
+            )
+            for op in ("extend", "reset"):
+                with self.assertRaisesRegex(ValueError, "sudo"):
+                    access.manage(op, {"allowAdmin": False})
+            with patch.object(access, "rotate", return_value="fake"):
+                self.assertEqual(
+                    access.manage("reset", {"allowAdmin": True})["password"], "fake"
+                )
 
     def test_expiration(self):
         access.write(access.LEASE, {"until": 1})

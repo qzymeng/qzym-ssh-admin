@@ -82,7 +82,18 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
           },
         );
       }
-      return op === "overview" ? {} : { password: "no-log" };
+      if (op === "overview")
+        return {
+          sessions: [{ user: "root", ip: "private" }],
+          account: { exists: true },
+          sshUsers: ["root"],
+          records: [{ rec: "test" }],
+          policy: { record: true },
+          trends: [],
+          health: { ssh: "active" },
+        };
+      if (op === "reset") return { allowAdmin: data.allowAdmin };
+      return { password: "no-log" };
     },
     ":memory:",
   );
@@ -250,6 +261,68 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   const profile = await (await request("me")).json();
   assert.equal(profile.nickname, "");
   assert.equal(profile.logtoName, "原昵称");
+  assert.equal((await request("roles")).status, 403);
+  assert.equal(
+    (await post("roles", { name: "越权", permissions: ["manage", "members"] }))
+      .status,
+    403,
+  );
+  login("admin");
+  const { roles } = await (await request("roles")).json();
+  const admin = roles.find((r) => r.id === "admin");
+  const update = (r, permissions) =>
+    post("roles", {
+      id: r.id,
+      name: r.name,
+      revision: r.revision,
+      permissions,
+    });
+  assert.equal((await update(admin, ["overview"])).status, 400);
+  const custom = await post("roles", {
+    name: "巡检",
+    permissions: ["overview", "access", "reset", "members"],
+  });
+  const created = await custom.json();
+  const role = created.roles.find((r) => r.id === created.id);
+  assert.equal(
+    (await post("role", { id: "guest", role: role.id })).status,
+    200,
+  );
+  login("guest");
+  const restricted = await (await request("overview")).json();
+  assert.equal(restricted.sessionCount, 1);
+  assert.equal(restricted.sessions, undefined);
+  assert.equal(restricted.policy, undefined);
+  assert.equal(restricted.records, undefined);
+  assert.equal(
+    (await (await post("reset", { allowAdmin: true })).json()).allowAdmin,
+    false,
+  );
+  assert.equal((await request("members")).status, 200);
+  assert.equal(
+    (await post("role", { id: "other", role: "admin" })).status,
+    403,
+  );
+  assert.equal((await post("disconnect", { confirm: "root" })).status, 403);
+  assert.equal((await post("on-admin", {})).status, 403);
+  login("admin");
+  assert.equal((await update(role, ["frames"])).status, 200);
+  login("guest");
+  assert.equal((await request("frames")).status, 200);
+  assert.equal((await exp("raw")).status, 403);
+  assert.equal((await request("trends")).status, 403);
+  assert.deepEqual(Object.keys(await (await request("overview")).json()), [
+    "records",
+  ]);
+  login("admin");
+  assert.equal(
+    (await update(admin, ["members", "assign", "manage"])).status,
+    200,
+  );
+  assert.equal((await request("me")).status, 401);
+  login("admin");
+  assert.equal((await request("overview")).status, 403);
+  assert.equal((await post("check", {})).status, 403);
   assert.equal((await post("logout", {})).status, 200);
   assert.equal((await request("me")).status, 401);
 });

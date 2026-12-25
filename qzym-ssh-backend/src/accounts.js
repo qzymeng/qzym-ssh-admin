@@ -1,4 +1,4 @@
-const roles = new Set(["admin", "operator", "auditor", "viewer", "disabled"]);
+import { roleStore, canAssign } from "./roles.js";
 const idPattern = /^[a-zA-Z0-9_-]{1,128}$/;
 
 // Logto exposes profile fields as claims in OIDC and under profile in its directory.
@@ -94,6 +94,10 @@ export function accounts(db, admins) {
     "CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, role TEXT NOT NULL, nickname TEXT NOT NULL DEFAULT '', lastLogin INTEGER);",
   );
   const lookup = db.prepare("SELECT * FROM members WHERE id=?");
+  const roles = roleStore(db);
+  const identity = db.prepare(
+    "SELECT m.*,r.name AS roleName,r.grants FROM members m JOIN roles r ON r.id=m.role WHERE m.id=?",
+  );
   const assign = db.prepare(
     "INSERT INTO members(id,role) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET role=excluded.role",
   );
@@ -109,14 +113,36 @@ export function accounts(db, admins) {
       throw e;
     }
   }
-  db.exec("PRAGMA user_version=2");
+  db.exec("PRAGMA user_version=3");
   function current(id) {
     if (!id) return;
-    const member = lookup.get(id);
-    if (member && member.role !== "disabled") return member;
+    const row = identity.get(id);
+    if (row && row.role !== "disabled") {
+      const { grants, ...member } = row;
+      return { ...member, permissions: JSON.parse(grants) };
+    }
   }
   return {
     current,
+    roles(actor) {
+      const rights = current(actor)?.permissions ?? [];
+      return roles
+        .list()
+        .map((r) => ({ ...r, assignable: canAssign(rights, r.permissions) }));
+    },
+    saveRole(actor, body, log) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        if (!current(actor)?.permissions.includes("manage"))
+          throw Error("没有权限管理角色");
+        const id = roles.save(actor, body, log);
+        db.exec("COMMIT");
+        return id;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
     list: () =>
       db.prepare("SELECT * FROM members ORDER BY lastLogin DESC,id").all(),
     nickname(id, value) {
@@ -132,13 +158,29 @@ export function accounts(db, admins) {
       );
       return current(id);
     },
-    setRole(actor, id, role, log) {
-      if (typeof id !== "string" || !idPattern.test(id) || !roles.has(role))
+    setRole(actor, id, role, log, revision) {
+      const rights = current(actor)?.permissions ?? [];
+      if (!rights.includes("assign")) throw Error("没有权限分配角色");
+      if (
+        typeof id !== "string" ||
+        !idPattern.test(id) ||
+        (role !== "disabled" && !roles.exists(role))
+      )
         throw Error("用户 ID 或角色无效");
       if (actor === id) throw Error("不能更改自己的管理员权限");
       db.exec("BEGIN IMMEDIATE");
       try {
         const previous = lookup.get(id)?.role || "disabled";
+        const choices = roles.list();
+        const next = choices.find((r) => r.id === role);
+        if (revision !== undefined && next?.revision !== revision)
+          throw Error("角色已变更，请刷新后重试");
+        for (const target of [previous, role]) {
+          if (target === "disabled") continue;
+          const item = choices.find((r) => r.id === target);
+          if (!item || !canAssign(rights, item.permissions))
+            throw Error("不能更改或授予超出自身权限的角色");
+        }
         assign.run(id, role);
         db.prepare(
           "DELETE FROM sessions WHERE json_extract(body,'$.user')=?",

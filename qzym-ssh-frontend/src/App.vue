@@ -16,8 +16,10 @@ import {
   Clock,
   User,
   TopRight,
+  UserFilled,
 } from "@element-plus/icons-vue";
 import Members from "./Members.vue";
+import Roles from "./Roles.vue";
 import RecordingPolicy from "./RecordingPolicy.vue";
 import { io } from "socket.io-client";
 import { api, date, duration } from "./api";
@@ -33,6 +35,7 @@ const menu = [
   "操作日志",
   "系统设置",
   "用户管理",
+  "角色权限",
 ];
 const icons = [
   Monitor,
@@ -43,19 +46,31 @@ const icons = [
   Clock,
   Setting,
   User,
+  UserFilled,
 ];
-const roles: Record<string, string> = {
-  admin: "管理员",
-  operator: "运维员",
-  auditor: "审计员",
-  viewer: "观察员",
-  disabled: "禁止访问",
-};
-const admin = computed(() => user.value?.role === "admin");
-const audit = computed(() => admin.value || user.value?.role === "auditor");
-const operate = computed(() => admin.value || user.value?.role === "operator");
+const pages = [
+  "overview",
+  "sessions",
+  "access",
+  "frames",
+  "history",
+  "operations",
+  "settings",
+  "members",
+  "members",
+];
+function can(key: string): boolean {
+  return user.value?.permissions?.includes(key) ?? false;
+}
+const audit = computed(() => can("frames"));
+const operate = computed(() => can("disconnect"));
 function visible(n: number) {
-  return n < 2 || admin.value || ([3, 4, 5].includes(n) && audit.value);
+  return can(pages[n]);
+}
+function heading(i: number) {
+  const start = i >= 6 ? 6 : i >= 3 ? 3 : 0;
+  if (pages.slice(start, i).some(can)) return "";
+  return ["主机管理", "安全审计", "配置"][start / 3];
 }
 const profile = ref(false),
   nickname = ref("");
@@ -113,7 +128,8 @@ const types: Record<string, string> = {
 const actions: Record<string, string> = {
   login: "后台登录",
   nickname: "设置昵称",
-  role: "变更权限",
+  role: "变更角色",
+  permissions: "角色权限",
   logout: "退出登录",
   play: "查看录像",
   export: "导出录像",
@@ -148,7 +164,14 @@ window.addEventListener("expired", expired);
 async function refresh() {
   if (!user.value) return;
   try {
-    const result = await api("overview");
+    const needHost = [
+      "overview",
+      "sessions",
+      "access",
+      "frames",
+      "settings",
+    ].some(can);
+    const result = needHost ? await api("overview") : (await api("me"), {});
     if (!user.value) return;
     data.value = result;
     if (!policy.value && result.policy)
@@ -179,6 +202,7 @@ async function records() {
   }
 }
 function go(n: number) {
+  if (!visible(n)) return;
   page.value = n;
   mobile.value = false;
   filter.value = "";
@@ -193,6 +217,7 @@ watch(page, (n) => {
 onMounted(async () => {
   try {
     user.value = await api("me");
+    page.value = pages.findIndex(can);
     await refresh();
     socket
       .on("connect", () => (live.value = true))
@@ -297,7 +322,7 @@ function count(k: string) {
     .reduce((a: number, r: any) => a + r.count, 0);
 }
 function recording(session: any) {
-  return data.value.records.find(
+  return data.value.records?.find(
     (r: any) => r.sid === session.id && r.user === session.user && r.active,
   );
 }
@@ -346,9 +371,7 @@ async function copy() {
       <nav>
         <template v-for="(item, i) in menu" :key="item">
           <template v-if="visible(i)"
-            ><small v-if="[0, 3, 6].includes(i)">{{
-              i === 0 ? "主机管理" : i === 3 ? "安全审计" : "配置"
-            }}</small>
+            ><small v-if="heading(i)">{{ heading(i) }}</small>
             <button :class="{ active: page === i }" @click="go(i)">
               <el-icon><component :is="icons[i]" /></el-icon>{{ item }}
             </button></template
@@ -356,7 +379,7 @@ async function copy() {
         </template>
       </nav>
       <footer>
-        <small>{{ roles[user.role] }}</small>
+        <small>{{ user.roleName }}</small>
         <button
           class="profile"
           @click="
@@ -412,23 +435,33 @@ async function copy() {
           :closable="false"
         />
         <Members
-          v-if="page === 7 && admin"
+          v-if="page === 7 && can('members')"
           :me="user.user"
           :my-name="displayName"
-          :roles="roles"
+          :editable="can('assign')"
+          @roles="go(8)"
+        /><Roles
+          v-else-if="page === 8 && can('members')"
+          :editable="can('manage')"
+          :own="user.role"
+          @members="go(7)"
+          @revoked="expired"
         /><template v-else-if="data">
           <div class="line heading">
             <h1>{{ menu[page] }}</h1>
-            <el-tag :type="data.health.ssh === 'active' ? 'success' : 'warning'"
+            <el-tag
+              v-if="data.health"
+              :type="data.health.ssh === 'active' ? 'success' : 'warning'"
               >SSH · {{ data.health.ssh || "未知" }}</el-tag
             ><span class="push"></span
             ><small>{{ live ? "实时更新" : "定时刷新" }}</small>
           </div>
           <el-alert
             v-if="
-              data.health.storage !== '正常' ||
-              data.health.audit ||
-              data.health.journal !== '运行中'
+              data.health &&
+              (data.health.storage !== '正常' ||
+                data.health.audit ||
+                data.health.journal !== '运行中')
             "
             type="warning"
             :closable="false"
@@ -444,7 +477,7 @@ async function copy() {
             <section class="stats">
               <div
                 v-for="(v, k) in {
-                  在线会话: data.sessions.length,
+                  在线会话: data.sessionCount,
                   登录成功: count('success'),
                   登录失败: count('failed'),
                   ...(audit
@@ -453,8 +486,7 @@ async function copy() {
                           .length,
                       }
                     : {
-                        在线账号: new Set(data.sessions.map((s: any) => s.user))
-                          .size,
+                        在线账号: data.onlineUsers,
                       }),
                 }"
                 :key="k"
@@ -465,12 +497,12 @@ async function copy() {
                 }}</span>
               </div>
             </section>
-            <div :class="{ grid: admin }">
+            <div :class="{ grid: can('access') }">
               <section>
                 <h3>登录趋势</h3>
                 <Trend :rows="data.trends" />
               </section>
-              <section v-if="admin" class="access">
+              <section v-if="can('access')" class="access">
                 <div class="line">
                   <h3>AI 临时授权</h3>
                   <span class="push"></span><el-icon><Key /></el-icon>
@@ -494,7 +526,7 @@ async function copy() {
               </section>
             </div>
           </template>
-          <section v-if="page <= 1">
+          <section v-if="page <= 1 && can('sessions')">
             <div class="line">
               <h3>在线会话</h3>
               <span class="push"></span>
@@ -525,7 +557,7 @@ async function copy() {
             >
               <el-table-column
                 v-if="page === 1 && operate"
-                :selectable="(r: any) => admin || r.user !== 'root'"
+                :selectable="(r: any) => can('root') || r.user !== 'root'"
                 reserve-selection
                 type="selection"
                 width="40"
@@ -557,7 +589,7 @@ async function copy() {
                   >
                   <small v-if="audit && !recording(row)">未录制</small
                   ><el-button
-                    v-if="admin || (operate && row.user !== 'root')"
+                    v-if="can('root') || (operate && row.user !== 'root')"
                     link
                     type="danger"
                     @click="act('disconnect', { key: row.key, user: row.user })"
@@ -567,16 +599,29 @@ async function copy() {
               ></el-table
             >
           </section>
-          <div class="grid" v-if="page === 2 && admin">
+          <div class="grid" v-if="page === 2 && can('access')">
             <section>
               <h3>ai-readonly</h3>
               <p>托管授权 · {{ lease.mode || "未开启" }} {{ lease.note }}</p>
               <h2 v-if="lease.until">
                 {{ duration(lease.until - now) }} · {{ date(lease.until) }} 到期
               </h2>
-              <p>授权时间（分钟）</p>
-              <el-input-number v-model="minutes" :min="1" :max="10080" />
-              <p v-if="!lease.until">
+              <p
+                v-if="
+                  lease.until ? can('extend') : can('on') || can('on-admin')
+                "
+              >
+                授权时间（分钟）
+              </p>
+              <el-input-number
+                v-if="
+                  lease.until ? can('extend') : can('on') || can('on-admin')
+                "
+                v-model="minutes"
+                :min="1"
+                :max="10080"
+              />
+              <p v-if="!lease.until && (can('on') || can('on-admin'))">
                 <el-input
                   v-model="note"
                   placeholder="填写授权用途"
@@ -588,24 +633,43 @@ async function copy() {
               </p>
               <div class="line">
                 <template v-if="!lease.until"
-                  ><el-button type="primary" @click="act('on')"
+                  ><el-button type="primary" v-if="can('on')" @click="act('on')"
                     >开启普通权限</el-button
-                  ><el-button type="warning" @click="act('on-admin')"
+                  ><el-button
+                    type="warning"
+                    v-if="can('on-admin')"
+                    @click="act('on-admin')"
                     >授予管理员</el-button
                   ></template
                 >
                 <template v-else
-                  ><el-button type="primary" @click="act('extend')"
+                  ><el-button
+                    type="primary"
+                    v-if="
+                      can('extend') &&
+                      (lease.mode !== 'on-admin' || can('on-admin'))
+                    "
+                    @click="act('extend')"
                     >延长时间</el-button
-                  ><el-button @click="act('reset')"
+                  ><el-button
+                    v-if="
+                      can('reset') &&
+                      (lease.mode !== 'on-admin' || can('on-admin'))
+                    "
+                    @click="act('reset')"
                     >重置密码</el-button
                   ></template
                 >
-                <el-button type="danger" plain @click="act('off')"
+                <el-button
+                  type="danger"
+                  plain
+                  v-if="can('off')"
+                  @click="act('off')"
                   >立即回收</el-button
                 >
               </div>
               <el-button
+                v-if="can('history')"
                 link
                 type="primary"
                 @click="
@@ -636,7 +700,7 @@ async function copy() {
               {{
                 data.policy?.record
                   ? "默认录制"
-                  : admin
+                  : can("settings")
                     ? "默认不录制"
                     : "按主机策略录制"
               }}。账号例外优先。仅保存终端输出，输出可能含敏感信息。
@@ -756,11 +820,11 @@ async function copy() {
                 width="120"
             /></el-table>
           </section>
-          <div v-if="page === 6 && admin" class="grid">
+          <div v-if="page === 6 && can('settings')" class="grid">
             <section>
               <h3>录制与自动清理</h3>
               <p>默认规则包含 root。请事先告知使用者，录制不采集隐藏按键。</p>
-              <el-form label-position="top"
+              <el-form label-position="top" :disabled="!can('policy')"
                 ><el-form-item label="默认录制新会话"
                   ><el-switch v-model="policy.record"
                 /></el-form-item>
@@ -780,15 +844,24 @@ async function copy() {
                     :min="128"
                     :max="1048576" /></el-form-item
               ></el-form>
-              <el-button type="primary" @click="act('policy', policy)"
+              <el-button
+                type="primary"
+                v-if="can('policy')"
+                @click="act('policy', policy)"
                 >保存策略</el-button
-              ><el-button @click="act('clean')">按已保存策略清理</el-button>
+              ><el-button v-if="can('clean')" @click="act('clean')"
+                >按已保存策略清理</el-button
+              >
             </section>
             <div>
               <section>
                 <h3>本机服务</h3>
                 <p v-for="(v, k) in data.health" :key="k">{{ k }} · {{ v }}</p>
-                <el-button link type="primary" @click="go(7)"
+                <el-button
+                  link
+                  type="primary"
+                  v-if="can('members')"
+                  @click="go(7)"
                   >管理用户权限 →</el-button
                 >
               </section>
@@ -807,7 +880,9 @@ async function copy() {
                   "
                 />
                 <p>磁盘可用 {{ bytes(data.free) }}</p>
-                <el-button @click="act('check')">检查管理库</el-button>
+                <el-button v-if="can('check')" @click="act('check')"
+                  >检查管理库</el-button
+                >
               </section>
             </div>
           </div>
@@ -815,7 +890,9 @@ async function copy() {
       </div>
     </main>
     <el-dialog title="退出登录" width="min(92%,440px)" v-model="exitDialog">
-      <p>统一退出会结束本站和当前浏览器的共享登录会话。独立登录的其他项目不受影响。</p>
+      <p>
+        统一退出会结束本站和当前浏览器的共享登录会话。独立登录的其他项目不受影响。
+      </p>
       <template #footer>
         <el-button :disabled="leaving" @click="logout('local')"
           >仅退出本站</el-button
@@ -826,9 +903,7 @@ async function copy() {
       </template>
     </el-dialog>
     <el-dialog title="个人账号" width="min(92%,440px)" v-model="profile"
-      ><p>
-        {{ roles[user.role] }} · Logto 昵称 {{ user.logtoName || "未设置" }}
-      </p>
+      ><p>{{ user.roleName }} · Logto 昵称 {{ user.logtoName || "未设置" }}</p>
       <el-form label-position="top" @submit.prevent="saveNickname"
         ><el-form-item label="项目昵称"
           ><el-input
@@ -887,7 +962,7 @@ async function copy() {
       :model-value="!!player"
       @close="player = null"
       width="min(96%,940px)"
-      ><Player v-if="player" :row="player"
+      ><Player v-if="player" :row="player" :can-export="can('export')"
     /></el-dialog>
   </template>
 </template>

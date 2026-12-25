@@ -2,6 +2,8 @@
 
 from playwright.sync_api import sync_playwright
 import time
+import json
+import subprocess
 from urllib.parse import urlparse, parse_qs
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from functools import partial
@@ -9,7 +11,26 @@ from threading import Thread
 from pathlib import Path
 
 now = int(time.time())
+access = json.loads(
+    subprocess.check_output(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            """
+import {DatabaseSync} from 'node:sqlite';
+import {accounts} from './qzym-ssh-backend/src/accounts.js';
+import {catalog} from './qzym-ssh-backend/src/roles.js';
+const db=new DatabaseSync(':memory:');
+db.exec('CREATE TABLE sessions(body TEXT)');
+console.log(JSON.stringify({catalog,roles:accounts(db,new Set(['fixture'])).roles('fixture')}));
+""",
+        ]
+    )
+)
 host = dict(
+    sessionCount=1,
+    onlineUsers=1,
     sessions=[
         dict(
             id="7",
@@ -45,6 +66,33 @@ host = dict(
 
 def route(r):
     name = r.request.url.split("?")[0].split("/")[-1]
+    if name == "role":
+        assert r.request.post_data_json == {
+            "id": "other",
+            "role": "viewer",
+            "revision": 1,
+        }
+        r.fulfill(json={"ok": True})
+        return
+    if name == "roles":
+        if r.request.method == "POST":
+            body = r.request.post_data_json
+            assert body["name"] == "夜间巡检" and set(body["permissions"]) == {
+                "frames",
+                "export",
+            }
+            r.fulfill(
+                json={
+                    "id": "night",
+                    "roles": [
+                        *access["roles"],
+                        dict(**body, id="night", count=0, revision=1),
+                    ],
+                }
+            )
+        else:
+            r.fulfill(json=access)
+        return
     if name == "export":
         data = r.request.post_data_json
         assert data["rec"] == "test" and data["zone"]
@@ -80,6 +128,8 @@ def route(r):
             "me": {
                 "user": "fixture",
                 "role": "admin",
+                "roleName": "管理员",
+                "permissions": access["roles"][0]["permissions"],
                 "logtoName": "测试用户",
                 "nickname": "",
             },
@@ -185,16 +235,40 @@ with (
             "操作日志",
             "系统设置",
             "用户管理",
+            "角色权限",
         ):
             if width < 780:
                 page.locator(".mobile").click()
             page.locator("nav button").filter(has_text=label).click()
             if label == "用户管理":
                 page.get_by_text("测试成员").first.wait_for(timeout=3000)
+                page.get_by_role("row").filter(has_text="测试成员").locator(
+                    ".el-select"
+                ).click()
+                page.get_by_role("option", name="观察员", exact=True).click()
+                page.get_by_role("button", name="确定", exact=True).click(timeout=4000)
+                page.get_by_text("权限已更新", exact=True).wait_for(timeout=4000)
             else:
                 page.locator("h1").filter(has_text=label).wait_for(timeout=3000)
             if label == "系统设置":
                 page.get_by_text("SSH 账号录制").first.wait_for(timeout=3000)
+            if label == "角色权限":
+                page.get_by_role("checkbox", name="管理角色权限").wait_for()
+                assert page.get_by_role("checkbox", name="管理角色权限").is_disabled()
+                page.screenshot(path=f".play/roles-{width}.png", full_page=True)
+                page.get_by_role("button", name="新建角色").click()
+                page.get_by_label("角色名称").fill("夜间巡检")
+                page.get_by_role("checkbox", name="导出录像").check()
+                assert page.get_by_role(
+                    "checkbox", name="实时旁观与录像回放"
+                ).is_checked()
+                page.get_by_role("checkbox", name="实时旁观与录像回放").uncheck()
+                assert not page.get_by_role("checkbox", name="导出录像").is_checked()
+                page.get_by_role("checkbox", name="导出录像").check()
+                page.get_by_role("button", name="创建角色").click()
+                page.get_by_role("button", name="确认保存").click()
+                page.locator(".choices button").filter(has_text="夜间巡检").wait_for()
+                page.wait_for_timeout(500)
             if label == "在线会话":
                 page.get_by_text("详情", exact=True).first.click()
                 page.get_by_text("会话详情").wait_for()
@@ -256,5 +330,22 @@ with (
         assert not errors, errors
         print("UI OK", width)
         page.close()
+    restricted = browser.new_page()
+    restricted.route("**/api/**", route)
+    restricted.route(
+        "**/api/me",
+        lambda r: r.fulfill(
+            json=dict(
+                user="demo",
+                roleName="仅操作日志",
+                role="custom",
+                permissions=["operations"],
+            )
+        ),
+    )
+    restricted.goto(f"http://127.0.0.1:{srv.server_port}/", wait_until="networkidle")
+    assert restricted.locator("nav button").all_text_contents() == ["操作日志"]
+    assert restricted.locator("h1").inner_text() == "操作日志"
+    restricted.close()
     browser.close()
     srv.shutdown()

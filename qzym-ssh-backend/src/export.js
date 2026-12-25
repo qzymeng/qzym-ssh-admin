@@ -201,7 +201,7 @@ export async function exportRecording(req, res, call, db, log, valid) {
   const check = () => {
     if (
       res.destroyed ||
-      !["admin", "auditor"].includes(valid(req.session)?.role) ||
+      !valid(req.session)?.permissions?.includes("export") ||
       !db
         .prepare("SELECT 1 FROM sessions WHERE id=? AND expires>unixepoch()")
         .get(req.sessionID)

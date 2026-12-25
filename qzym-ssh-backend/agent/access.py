@@ -167,6 +167,8 @@ def manage(op, data):
             revoke()
             return status()
         if op == "extend" or op == "reset":
+            if old.get("mode") == "on-admin" and data.get("allowAdmin") is not True:
+                raise ValueError("操作 sudo 授权需要授予 sudo 权限")
             if old.get("until", 0) <= time.time():
                 raise ValueError("授权未开启或已过期")
         elif op not in ("on", "on-admin"):

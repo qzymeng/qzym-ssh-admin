@@ -5,7 +5,7 @@ import { api, date } from "./api";
 const props = defineProps<{
   me: string;
   myName: string;
-  roles: Record<string, string>;
+  editable: boolean;
 }>();
 function memberName(row: any) {
   return row.id === props.me
@@ -19,13 +19,10 @@ const local = ref<any[]>([]),
   busy = ref(false),
   filter = ref(""),
   page = ref(1);
-const descriptions: Record<string, string> = {
-  admin: "完整管理，包括 root 会话、临时授权、录制策略和成员权限",
-  operator: "查看概览和会话，可断开非 root 会话",
-  auditor: "查看会话、实时旁观、录像、审计记录和操作日志",
-  viewer: "仅查看概览和会话详情",
-  disabled: "禁止登录此项目，保留 Logto 账号",
-};
+const emit = defineEmits(["roles"]);
+const allowed = ref<Record<string, number>>({});
+const roles = ref<Record<string, string>>({});
+const descriptions = ref<Record<string, string>>({});
 const members = computed(() => {
   const map = new Map<string, any>();
   for (const u of local.value) map.set(u.id, { ...u });
@@ -53,6 +50,26 @@ async function load() {
   busy.value = true;
   warning.value = "";
   try {
+    const result = await api("roles");
+    const labels = new Map<string, string>(
+      result.catalog.flatMap((g: any) =>
+        g.items.map((p: any) => [p.key, p.label]),
+      ),
+    );
+    roles.value = Object.fromEntries(
+      result.roles.map((r: any) => [r.id, r.name]),
+    );
+    roles.value.disabled = "禁止访问";
+    allowed.value = Object.fromEntries(
+      result.roles
+        .filter((r: any) => r.assignable)
+        .map((r: any) => [r.id, r.revision]),
+    );
+    descriptions.value.disabled = "禁止登录此项目，保留 Logto 账号";
+    for (const r of result.roles)
+      descriptions.value[r.id] = r.permissions
+        .map((key: string) => labels.get(key))
+        .join("、");
     local.value = await api("members");
     const all: any[] = [];
     const seen = new Set();
@@ -81,15 +98,15 @@ async function change(row: any, role: string) {
         "（" +
         row.id +
         "）设为「" +
-        props.roles[role] +
+        roles.value[role] +
         "」？" +
-        descriptions[role] +
+        descriptions.value[role] +
         "。保存后该账号需重新登录。",
       "修改项目权限",
       { type: "warning" },
     );
     busy.value = true;
-    await api("role", { id: row.id, role });
+    await api("role", { id: row.id, role, revision: allowed.value[role] });
     local.value = await api("members");
     ElMessage.success("权限已更新");
   } catch (e: any) {
@@ -101,7 +118,11 @@ async function change(row: any, role: string) {
 onMounted(load);
 </script>
 <template>
-  <h1 style="margin-bottom: 20px">用户管理</h1>
+  <div class="line heading">
+    <h1>用户管理</h1>
+    <span class="push"></span
+    ><el-button @click="emit('roles')">角色权限</el-button>
+  </div>
   <section>
     <div class="line">
       <h3>Logto 用户 · {{ members.length }}</h3>
@@ -154,7 +175,12 @@ onMounted(load);
         ><template #default="{ row }">
           <el-tag v-if="row.isSuspended" type="danger">Logto 已停用</el-tag>
           <el-select
-            :disabled="busy || row.id === me"
+            :disabled="
+              !editable ||
+              busy ||
+              row.id === me ||
+              (row.role !== 'disabled' && !allowed[row.role])
+            "
             :model-value="row.role"
             @change="(v: string) => change(row, v)"
           >
@@ -163,7 +189,9 @@ onMounted(load);
               :key="key"
               :label="label"
               :value="key"
-              :disabled="row.isSuspended && key !== 'disabled'"
+              :disabled="
+                key !== 'disabled' && (row.isSuspended || !allowed[key])
+              "
             /> </el-select></template></el-table-column
     ></el-table>
     <div v-if="members.length > 20" class="line">
@@ -173,11 +201,5 @@ onMounted(load);
         >下一页</el-button
       >
     </div>
-  </section>
-  <section>
-    <h3>角色说明</h3>
-    <p v-for="(v, k) in descriptions" :key="k">
-      <strong>{{ roles[k] }}</strong>　{{ v }}
-    </p>
   </section>
 </template>

@@ -22,7 +22,7 @@ import { Download, ArrowDown } from "@element-plus/icons-vue";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { api, duration } from "./api";
-const props = defineProps<{ row: any }>(),
+const props = defineProps<{ row: any; canExport: boolean }>(),
   box = ref(),
   playing = ref(true),
   pos = ref(0),
@@ -205,7 +205,12 @@ onBeforeUnmount(() => {
         {{ label }}
       </button>
     </div>
-    <el-dropdown trigger="click" @command="download" :disabled="downloading">
+    <el-dropdown
+      v-if="canExport"
+      trigger="click"
+      @command="download"
+      :disabled="downloading"
+    >
       <el-button :icon="Download" :loading="downloading"
         >{{ downloading ? "导出中" : "导出" }}<el-icon><ArrowDown /></el-icon
       ></el-button>
