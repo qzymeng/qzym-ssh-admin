@@ -102,9 +102,7 @@ async function run(op: string, row?: Grant) {
         };
     if (!row && reuse.value)
       await ElMessageBox.confirm(
-        "将保留 " +
-          reuse.value.username +
-          " 的原有文件并重置密码。旧配置可能仍然生效，只能交给原使用者。",
+        `将保留 ${reuse.value.username}（UID ${reuse.value.uid}）的原有文件并重置密码。旧配置可能仍然生效，只能交给原使用者。`,
         "重新授权",
         {
           type: "warning",
@@ -276,7 +274,7 @@ function active(row: Grant) {
           v-model="reuse"
           clearable
           filterable
-          value-key="username"
+          value-key="uid"
           placeholder="新建账号，或选择保留账号重新授权"
           no-data-text="暂无可重新授权的账号"
           @change="
@@ -286,10 +284,12 @@ function active(row: Grant) {
         >
           <el-option
             v-for="item in options"
-            :key="item.username"
+            :key="item.uid"
             :value="item"
             :label="
               item.username +
+              ' · UID ' +
+              item.uid +
               ' · ' +
               (item.archived ? '已移除 · 保留数据' : '已回收')
             "
@@ -339,7 +339,10 @@ function active(row: Grant) {
       <small v-if="reuse"
         >沿用原 UID 和家目录，仅限原使用者。清空选择可新建账号。</small
       ><small v-else :class="{ invalid }">{{
-        invalid || "自动编号从 " + account.next + " 起，跳过占用名称。"
+        invalid ||
+        "优先补空号，当前首选 " +
+          account.next +
+          "。同名新建会分配新 UID 和新家目录，旧数据单独保留。"
       }}</small>
       <el-form-item label="授权用途" style="margin-top: 16px"
         ><el-input

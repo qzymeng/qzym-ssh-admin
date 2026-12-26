@@ -304,10 +304,97 @@ def import_retained(db):
     write(ROOT / "removed.json", registry)
 
 
+def archive_dir(name, uid):
+    return HOME_ROOT / ".qzym-retained" / f"{uid}-{name}"
+
+
+def archive_paths(name, uid):
+    folder = archive_dir(name, uid)
+    return [(HOME_ROOT / name, folder / "home"), (MAIL_ROOT / name, folder / "mail")]
+
+
+def check_folder(folder, create=False):
+    import stat
+
+    if create:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    info = folder.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise ValueError("保留目录权限不安全")
+
+
+def move_retained(name, info, restore=False):
+    """Move only verified, same-filesystem data. No copying or overwriting."""
+    import stat
+
+    uid = info["uid"]
+    folder = archive_dir(name, uid)
+    check_absent(name, uid)
+    idle(name, uid)
+    if os.path.lexists(CRON_ROOT / name):
+        raise ValueError("存在旧定时任务，请先核实")
+    if restore:
+        check_folder(folder.parent)
+        check_folder(folder)
+    protected_home(name, uid, info["home"], True)
+    check_folder(folder.parent, True)
+    check_folder(folder, True)
+    registry = removed_ids()
+    kept = registry.setdefault("kept", {})
+    archives = registry.setdefault("archives", {})
+    key = str(uid)
+    if restore:
+        if name in kept or archives.get(key) != info:
+            raise ValueError("保留记录已变化")
+        del archives[key]
+        kept[name] = dict(info, home=str(HOME_ROOT / name))
+    else:
+        if key in archives or kept.get(name) != info:
+            raise ValueError("保留记录已变化")
+        del kept[name]
+        archives[key] = dict(info, username=name, home=str(folder / "home"))
+    moved = []
+    try:
+        for index, (current, archived) in enumerate(archive_paths(name, uid)):
+            src, dst = (archived, current) if restore else (current, archived)
+            if os.path.lexists(dst):
+                raise ValueError("目标路径已占用，拒绝覆盖")
+            if os.path.lexists(src):
+                meta = src.lstat()
+                if meta.st_uid != uid or not (
+                    stat.S_ISREG(meta.st_mode) if index else stat.S_ISDIR(meta.st_mode)
+                ):
+                    raise ValueError("保留文件归属异常")
+                src.rename(dst)
+                moved.append((src, dst))
+        write(ROOT / "removed.json", registry)
+    except Exception:
+        for src, dst in reversed(moved):
+            if not os.path.lexists(src):
+                dst.rename(src)
+        raise
+    if restore:
+        folder.rmdir()
+
+
+def park_previous(name):
+    info = removed_ids().get("kept", {}).get(name)
+    if info and info["deleted"]:
+        move_retained(name, info)
+
+
 def protected_home(name, uid, home, missing=False):
     import stat, pwd
 
     path = HOME_ROOT / name
+    if str(archive_dir(name, uid) / "home") == home:
+        path = Path(home)
+        check_folder(path.parent.parent)
+        check_folder(path.parent)
     if (
         not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,62}[$]?", name)
         or name == "root"
@@ -368,11 +455,18 @@ def inventory():
     rows = [dict(row) for row in account_list()]
     active = {item["username"] for item in read_state()["items"]}
     known = {r["username"]: r for r in rows}
-    for name, info in removed_ids().get("kept", {}).items():
+    registry = removed_ids()
+    entries = list(registry.get("kept", {}).items())
+    entries.extend(
+        (item["username"], item) for item in registry.get("archives", {}).values()
+    )
+    for name, info in entries:
         uid = info["uid"]
         row = known.get(name)
         if info["deleted"]:
-            if row or name in active:
+            if (row or name in active) and info["home"] != str(
+                archive_dir(name, uid) / "home"
+            ):
                 continue
             conflict = any(r["uid"] == uid for r in rows)
             rows.append(
@@ -402,15 +496,22 @@ def inventory():
 
 
 def reusable(allow_admin):
-    kept = removed_ids().get("kept", {})
+    registry = removed_ids()
+    kept = registry.get("kept", {})
     result = []
+    occupied = {r["username"] for r in account_list()}
     for row in inventory():
         name = row["username"]
+        info = registry.get("archives", {}).get(str(row["uid"])) or kept.get(name)
         if (
-            row["reason"]
+            not info
+            or info["uid"] != row["uid"]
+            or (row.get("archived") and name in occupied)
+            or row["reason"]
             or not (row.get("archived") or row.get("retired"))
-            or (kept[name]["admin"] and not allow_admin)
-            or row["home"] != str(HOME_ROOT / name)
+            or (info["admin"] and not allow_admin)
+            or row["home"]
+            not in (str(HOME_ROOT / name), str(archive_dir(name, row["uid"]) / "home"))
             or not re.fullmatch("[a-z][a-z0-9_-]{0,30}", name)
         ):
             continue
@@ -433,7 +534,10 @@ def reopen(data):
     ):
         raise ValueError("账号状态已变化或没有重新授权权限")
     name, uid = choice["username"], choice["uid"]
-    path = protected_home(name, uid, str(HOME_ROOT / name))
+    archived = removed_ids().get("archives", {}).get(str(uid))
+    path = protected_home(
+        name, uid, archived["home"] if archived else str(HOME_ROOT / name)
+    )
     idle(name, uid)
     if any(
         os.path.lexists(path / x)
@@ -452,6 +556,10 @@ def reopen(data):
             except KeyError:
                 continue
             raise ValueError("原用户组名称或编号已被占用")
+        if archived:
+            park_previous(name)
+            move_retained(name, archived, True)
+            path = HOME_ROOT / name
         run(
             "useradd",
             "-M",
@@ -492,6 +600,31 @@ def purge_account(data):
         raise ValueError("账号受保护或状态已变化，请刷新")
     if not shutil.rmtree.avoids_symlink_attacks:
         raise ValueError("主机不支持安全目录清理")
+    registry = removed_ids()
+    saved = registry.get("archives", {}).get(str(uid))
+    if saved and saved["username"] == name and row.get("archived"):
+        import pwd
+
+        try:
+            pwd.getpwuid(uid)
+        except KeyError:
+            pass
+        else:
+            raise ValueError("UID 已被占用")
+        path = protected_home(name, uid, saved["home"], True)
+        folder = archive_dir(name, uid)
+        mail = folder / "mail"
+        if os.path.lexists(mail):
+            meta = mail.lstat()
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != uid:
+                raise ValueError("保留邮箱归属异常")
+            mail.unlink()
+        if path:
+            shutil.rmtree(path)
+        folder.rmdir()
+        del registry["archives"][str(uid)]
+        write(ROOT / "removed.json", registry)
+        return
     # Check ownership before deleting the account so a known conflict cannot
     # leave a partially removed account.
     protected_home(name, uid, row["home"], True)
@@ -597,10 +730,8 @@ def grant_id_options():
 def available(name):
     import pwd, grp
 
-    if name in removed_ids()["names"]:
-        return False
     if name in ("root", USER, "nobody", "sudo", "docker") or os.path.lexists(
-        "/home/" + name
+        CRON_ROOT / name
     ):
         return False
     for lookup in (pwd.getpwnam, grp.getgrnam):
@@ -609,7 +740,27 @@ def available(name):
             return False
         except KeyError:
             pass
-    return True
+    info = removed_ids().get("kept", {}).get(name)
+    if info and info["deleted"]:
+        try:
+            check_absent(name, info["uid"])
+            protected_home(name, info["uid"], info["home"], True)
+            mail = MAIL_ROOT / name
+            if os.path.lexists(mail) and (
+                mail.is_symlink()
+                or not mail.is_file()
+                or mail.stat().st_uid != info["uid"]
+                or mail.stat().st_dev != HOME_ROOT.stat().st_dev
+            ):
+                return False
+            return True
+        except (ValueError, OSError):
+            return False
+    return (
+        not info
+        and not os.path.lexists(HOME_ROOT / name)
+        and not os.path.lexists(MAIL_ROOT / name)
+    )
 
 
 def names_for(state, requested):
@@ -626,6 +777,7 @@ def names_for(state, requested):
                 raise ValueError("用户名、同名组或主目录已存在，或名称已保留：" + name)
             reserved.add(name)
     names = []
+    state["next"] = 1
     for name in requested:
         if not name:
             while True:
@@ -752,6 +904,7 @@ def set_expiry(name, until):
 def provision(name):
     if not available(name):
         raise ValueError("账号已存在，请更换用户名")
+    park_previous(name)
     # Start expired and locked, using a private group and a fresh home.
     run(
         "useradd",

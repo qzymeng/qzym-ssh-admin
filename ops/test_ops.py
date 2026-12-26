@@ -514,6 +514,114 @@ class Agent(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "公钥"):
                     access.manage("on", args)
 
+    def test_lowest_free_number_and_manual_reuse(self):
+        import pwd, grp
+        from types import SimpleNamespace
+
+        def lookup(name):
+            if name in ("ai-001", "ai-004"):
+                return SimpleNamespace(pw_name=name)
+            raise KeyError(name)
+
+        state = dict(next=109, items=[dict(username="ai-002")])
+        access.write(
+            self.root / "removed.json", dict(names=["ai-003"], uids=[1003], gids=[1003])
+        )
+        with (
+            patch.object(pwd, "getpwnam", side_effect=lookup),
+            patch.object(grp, "getgrnam", side_effect=KeyError),
+            patch.object(access, "HOME_ROOT", self.root),
+            patch.object(access, "MAIL_ROOT", self.root / "mail"),
+            patch.object(access, "CRON_ROOT", self.root / "cron"),
+        ):
+            self.assertEqual(access.names_for(state, ["", ""]), ["ai-003", "ai-005"])
+            self.assertEqual(
+                access.names_for(state, ["", "ai-003", ""]),
+                ["ai-005", "ai-003", "ai-006"],
+            )
+            for taken in ["ai-001", "ai-002", "ai-004"]:
+                with self.assertRaises(ValueError):
+                    access.names_for(state, [taken])
+            (self.root / "ai-003").mkdir()
+            self.assertEqual(access.names_for(state, [""]), ["ai-005"])
+            with self.assertRaises(ValueError):
+                access.names_for(state, ["ai-003"])
+
+    def test_same_name_archive_isolation(self):
+        import pwd, grp
+
+        name = "ai-003"
+        home = self.root / name
+        home.mkdir()
+        (home / "old").write_text("kept")
+        access.remember(name, 1003, str(home), True)
+
+        # Simulate the old UID only on the original directory inode.
+        inode = home.stat().st_ino
+        original = Path.lstat
+
+        def fake_owner(path):
+            info = original(path)
+            if info.st_ino != inode:
+                return info
+            fields = list(info)
+            fields[4] = 1003
+            return type(info)(fields)
+
+        with (
+            patch.object(access, "HOME_ROOT", self.root),
+            patch.object(access, "MAIL_ROOT", self.root / "mail"),
+            patch.object(access, "CRON_ROOT", self.root / "cron"),
+            patch.object(access, "account_list", side_effect=list),
+            patch.object(access, "local_users", return_value={}),
+            patch.object(access, "idle"),
+            patch.object(Path, "lstat", fake_owner),
+            patch.object(pwd, "getpwall", return_value=[]),
+            patch.object(
+                access, "run", side_effect=AssertionError("no system commands")
+            ),
+            patch.object(pwd, "getpwnam", side_effect=KeyError),
+            patch.object(pwd, "getpwuid", side_effect=KeyError),
+            patch.object(grp, "getgrnam", side_effect=KeyError),
+        ):
+            self.assertTrue(access.available(name))
+            with patch.object(
+                access, "write", side_effect=OSError("simulated full disk")
+            ):
+                with self.assertRaises(OSError):
+                    access.park_previous(name)
+            self.assertEqual((home / "old").read_text(), "kept")
+            access.park_previous(name)
+            self.assertFalse(home.exists())
+            archive = access.archive_dir(name, 1003)
+            self.assertEqual((archive / "home/old").read_text(), "kept")
+            self.assertEqual(archive.stat().st_mode & 0o777, 0o700)
+            access.move_retained(name, access.removed_ids()["archives"]["1003"], True)
+            self.assertEqual((home / "old").read_text(), "kept")
+            access.park_previous(name)
+            home.mkdir()
+            (home / "new").write_text("new")
+            access.remember(name, 1005, str(home), True)
+            self.assertEqual({c["uid"] for c in access.reusable(True)}, {1003, 1005})
+            active = dict(
+                username=name, uid=1005, managed=True, reason="请先回收临时授权"
+            )
+            with (
+                patch.object(access, "account_list", return_value=[active]),
+                patch.object(agent, "ssh_users", return_value=[name]),
+                patch.object(agent, "publish_policy"),
+            ):
+                self.assertEqual(access.reusable(True), [])
+                agent.dispatch("policy", dict(agent.DEFAULT, overrides={name: True}))
+                agent.dispatch(
+                    "purgeAccount",
+                    dict(username=name, confirm=name, uid=1003, archived=True),
+                )
+                with agent.connect() as db:
+                    self.assertEqual(agent.policy(db)["overrides"], {name: True})
+            self.assertEqual((home / "new").read_text(), "new")
+            self.assertEqual([c["uid"] for c in access.reusable(True)], [1005])
+
     def test_parallel_grants(self):
         from concurrent.futures import ThreadPoolExecutor
 

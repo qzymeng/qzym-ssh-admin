@@ -114,7 +114,11 @@ def route(r):
         )
         return
     if name == "reusable":
-        r.fulfill(json=[dict(username="former", uid=1004, archived=True)])
+        r.fulfill(
+            json=[
+                dict(username="former", uid=uid, archived=True) for uid in (1004, 1014)
+            ]
+        )
         return
     if name == "purgeAccount":
         assert r.request.post_data_json == dict(
@@ -399,10 +403,16 @@ with (
                 page.wait_for_timeout(450)
                 page.get_by_text("新建授权", exact=True).click(timeout=4000)
                 page.locator(".el-dialog:visible .el-select").first.click()
-                page.get_by_role("option", name="former", exact=False).click(
+                page.get_by_role(
+                    "option", name="former · UID 1014", exact=False
+                ).wait_for(timeout=4000)
+                page.get_by_role("option", name="former · UID 1004", exact=False).click(
                     timeout=4000
                 )
                 page.get_by_role("button", name="重新授权", exact=True).click(
+                    timeout=4000
+                )
+                page.get_by_text("former（UID 1004）", exact=False).wait_for(
                     timeout=4000
                 )
                 page.get_by_role("button", name="确认重新授权").click(timeout=4000)

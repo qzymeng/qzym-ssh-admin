@@ -137,7 +137,7 @@ async function remove() {
         ? "已彻底清理 " + account.username
         : "已移除 " + account.username + "，家目录已保留",
     );
-    emit("removed", account.username);
+    if (!account.archived) emit("removed", account.username);
   } catch (e: any) {
     ElMessage.error(e.message);
   } finally {
@@ -328,7 +328,9 @@ async function remove() {
     <template v-if="target">
       <p class="warning" v-if="purge">
         将永久清理 <strong>{{ target.username }}</strong>（UID
-        {{ target.uid }}）的本地账号、家目录
+        {{ target.uid }}）的{{
+          target.archived ? "保留数据，原家目录" : "本地账号、家目录"
+        }}
         <code>{{
           target.home
         }}</code>、本地邮箱与个人定时任务。保留审计记录，其他路径的文件不会自动删除。请确认已有备份和其他管理入口。

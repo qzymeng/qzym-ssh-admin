@@ -418,7 +418,10 @@ def dispatch(op, d):
                 else:
                     remove_account(d)
                 p = policy(db)
-                if p["overrides"].pop(d["username"], None) is not None:
+                if (
+                    not d.get("archived")
+                    and p["overrides"].pop(d["username"], None) is not None
+                ):
                     db.execute(
                         "INSERT OR REPLACE INTO state VALUES('policy',?)",
                         (json.dumps(p),),
