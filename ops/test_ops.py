@@ -81,6 +81,8 @@ class Agent(unittest.TestCase):
             (agent, "DB", "events.db"),
             (agent, "ROOT", "."),
             (agent, "FLAG", "record"),
+            (agent.dashboard, "DISPLAYS", "displays"),
+            (agent.dashboard, "ORIGINAL", "legacy"),
             (access, "ROOT", "."),
             (access, "LEASE", "lease.json"),
         ]:
@@ -171,6 +173,53 @@ class Agent(unittest.TestCase):
                 self.assertEqual(
                     [(r["bucket"], r["count"]) for r in rows], sorted(counts.items())
                 )
+
+    def test_login_display(self):
+        import os, pwd, io, contextlib
+
+        uid = os.getuid()
+        name = pwd.getpwuid(uid).pw_name
+        user = dict(username=name, uid=uid)
+        item = dict(user, mode="text", text="欢迎\n$(id) %s")
+        from types import SimpleNamespace
+        user_info = SimpleNamespace(pw_uid=uid, pw_shell="/bin/bash")
+        with patch.object(pwd, "getpwnam", return_value=user_info):
+            for bad in [dict(uid=uid+1), dict(text="\x1b]52;"), dict(text="a\rb"),
+                        dict(text=" "), dict(mode="off"), dict(username="../x")]:
+                with self.assertRaises(ValueError):
+                    agent.dispatch("setLoginDisplay", {**item, **bad})
+            agent.dispatch("setLoginDisplay", item)
+            path = agent.dashboard.DISPLAYS / str(uid)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+            path.unlink()
+            agent.initialize()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                agent.dashboard.show()
+            self.assertEqual(out.getvalue(), item["text"]+"\n")
+            agent.dashboard.ORIGINAL.touch()
+            self.assertEqual(agent.dashboard.original_mode(0), "panel")
+            self.assertEqual(agent.dashboard.original_mode(1002), "off")
+            agent.dispatch("setLoginDisplay", dict(user, mode="original", text=""))
+            self.assertFalse(path.exists())
+            self.assertEqual(agent.dispatch("loginDisplay", user)["mode"], "original")
+
+    def test_dynamic_display(self):
+        import contextlib, io
+
+        panel = agent.dashboard
+        for uid in (0, 1002):
+            with (
+                patch.object(panel.os, "getuid", return_value=uid),
+                patch.object(panel, "sessions", return_value=[]) as online,
+                patch.object(panel, "previous", return_value=None) as previous,
+                patch.object(panel, "cmd", return_value=None),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                panel.dashboard("zh", [])
+                self.assertEqual(out.getvalue().count("系统信息"), 1)
+                self.assertIn("资源状态", out.getvalue())
+                self.assertEqual(online.called, uid == 0)
+                self.assertEqual(previous.called, uid == 0)
 
     def test_policy(self):
         with self.assertRaises(ValueError):

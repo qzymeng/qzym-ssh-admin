@@ -92,6 +92,7 @@ def verify(path, dest):
                 and name not in seen
                 and (
                     name in REQUIRED
+                    or name in ("agent/dashboard.py", "agent/recorder.py")
                     or name == "manifest.json"
                     or re.fullmatch(r"web/assets/[A-Za-z0-9_.-]+", name)
                 )

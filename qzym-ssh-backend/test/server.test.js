@@ -107,6 +107,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
           health: { ssh: "active" },
         };
       if (op === "hostAccounts") return [{ username: "demo", uid: 1002 }];
+      if (op === "loginDisplay" || op === "setLoginDisplay") return data;
       if (op === "purgeAccount") {
         assert.deepEqual(data, {
           username: "demo",
@@ -221,6 +222,12 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.doesNotMatch(await (await request("operations")).text(), /no-log/);
   assert.equal(calls, 2);
   const post = (path, body) => request(path, env.ORIGIN, body);
+  const display = { username: "root", uid: 0, mode: "text", text: "private-login-message\n$(id)" };
+  assert.deepEqual(await (await request("loginDisplay?username=root")).json(), { username: "root" });
+  assert.deepEqual(await (await post("loginDisplay", { ...display, path: "/tmp/x" })).json(), display);
+  assert.doesNotMatch(await (await request("operations")).text(), /private-login-message/);
+  for (const text of ["\x1b[0m", "a\rb", " ", "a".repeat(1501)])
+    assert.equal((await post("loginDisplay", { ...display, text })).status, 400);
   const removal = {
     username: "demo",
     uid: 1002,
@@ -447,6 +454,8 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   );
   login("guest");
   const restricted = await (await request("overview")).json();
+  assert.equal((await request("loginDisplay?username=root")).status, 403);
+  assert.equal((await post("loginDisplay", display)).status, 403);
   assert.equal(restricted.sessionCount, 1);
   assert.equal(restricted.sessions, undefined);
   assert.equal(restricted.policy, undefined);

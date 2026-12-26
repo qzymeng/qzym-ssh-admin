@@ -17,6 +17,7 @@ LINK = Path("/var/lib/qzym-ssh")
 OPT = Path("/opt/qzym-ssh")
 NAME = "qzym-ssh-backend"
 SCRIPT = BASE / "ops"
+PROFILE = Path("/etc/profile.d")
 KEYS = "ORIGIN ISSUER CLIENT_ID CLIENT_SECRET ADMINS SESSION_SECRET".split()
 DIRECTORY_KEYS = ["M2M_ID", "M2M_SECRET", "M2M_SCOPE"]
 HELP = """bash deploy.sh [init|update|publish|start|status|directory]
@@ -156,6 +157,7 @@ def config():
 
 def preflight(fresh):
     validate(cfg)
+    check_profile()
     check(
         BASE.stat().st_uid == 0 and not BASE.stat().st_mode & 0o022,
         "生产目录须归 root 所有且不能允许组或其他用户写入",
@@ -224,6 +226,35 @@ def backend_env():
     )
 
 
+def check_profile():
+    legacy = PROFILE / "90-qzym-ssh.sh"
+    saved = PROFILE / "90-qzym-ssh.sh.qzym-original"
+    if os.path.lexists(legacy):
+        check(
+            not legacy.is_symlink() and legacy.is_file()
+            and legacy.read_bytes() == (SCRIPT / "legacy-profile.txt").read_bytes()
+            and not os.path.lexists(saved),
+            f"已有自定义或重复的登录钩子，保留原文件，请先核对 {legacy} 和 {saved}",
+        )
+    return legacy, saved
+
+
+def install_profile():
+    legacy, saved = check_profile()
+    hook = (SCRIPT / "record.sh").read_text()
+    migrate = legacy.exists()
+    if migrate:
+        legacy.rename(saved)
+    try:
+        atomic(PROFILE / "qzym-ssh.sh", hook, 0o644)
+    except OSError:
+        if migrate:
+            saved.rename(legacy)
+        raise
+    if migrate:
+        print("已保留原登录面板钩子", saved)
+
+
 def system():
     missing = [
         pkg
@@ -251,9 +282,7 @@ def system():
         ident = rule.split()[1] if rule.startswith("-w") else "qzym_exec"
         if not any(ident in line and "qzym_" in line for line in current.splitlines()):
             cmd("auditctl", *shlex.split(rule))
-    atomic(
-        Path("/etc/profile.d/qzym-ssh.sh"), (SCRIPT / "record.sh").read_text(), 0o644
-    )
+    install_profile()
     atomic(
         Path("/usr/local/sbin/qzym-ai-access"),
         (SCRIPT / "ai-access.sh").read_text(),
@@ -380,6 +409,14 @@ def save_failure(release):
 def activate(release, *, rollback=False):
     folder = R / "releases" / release
     OPT.mkdir(exist_ok=True)
+    # Login helpers run unprivileged. Agent sources stay private (0600).
+    OPT.chmod(0o711)
+    for name in ("dashboard.py", "recorder.py"):
+        helper = folder / "agent" / name
+        # Pre-integration releases and backups do not contain these helpers.
+        if not helper.exists():
+            helper = SCRIPT.parent / "qzym-ssh-backend" / "agent" / name
+        atomic(OPT / name, helper.read_text(), 0o644)
     for name in ("agent.py", "access.py"):
         atomic(OPT / name, (folder / "agent" / name).read_text())
     system()

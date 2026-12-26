@@ -10,9 +10,12 @@
 npm --prefix qzym-ssh-backend test
 npm --prefix qzym-ssh-frontend run build
 python3 -m unittest discover -s ops -p 'test_[ol]*.py'
+QZYM_TEST_TLOG=/usr/bin/tlog-rec python3 ops/test_login.py -v
 python3 ops/test_ui.py
 python3 ops/bench_history.py 300000
 ```
+
+登录回归使用临时配置和真实伪终端。指定 tlog-rec 后会额外验证录制路径，录像写到测试临时文件。测试在启动时立即发送含中文及空格路径的 `clear && cd`，检查目录、终端尺寸、登录文本只显示一次，以及非交互式 Bash 不插入面板。浏览器测试模拟 API，在桌面和手机宽度下切换账号、保存纯文本并恢复原始显示。
 
 ## 测量边界
 

@@ -38,6 +38,7 @@ class Lifecycle(unittest.TestCase):
             ACTIVE=runtime / "active",
             LINK=root / "link",
             OPT=root / "opt",
+            PROFILE=root,
         )
         p = patch.multiple(m, **self.paths)
         p.start()
@@ -46,6 +47,25 @@ class Lifecycle(unittest.TestCase):
         self.envfile = "".join(k + "=" + v + "\n" for k, v in self.env.items())
         m.atomic(m.CONF, self.envfile)
         m.atomic(root / "docker-compose.yml", "name: qzym-ssh")
+
+    def test_profile_migration(self):
+        legacy = m.PROFILE / "90-qzym-ssh.sh"
+        saved = m.PROFILE / "90-qzym-ssh.sh.qzym-original"
+        original = (m.SCRIPT / "legacy-profile.txt").read_bytes()
+        legacy.write_bytes(original + b"# custom\n")
+        with self.assertRaises(ValueError):
+            m.install_profile()
+        self.assertFalse(saved.exists())
+        legacy.write_bytes(original)
+        with patch.object(m, "atomic", side_effect=OSError("full")):
+            with self.assertRaises(OSError):
+                m.install_profile()
+        self.assertEqual(legacy.read_bytes(), original)
+        m.install_profile()
+        m.install_profile()
+        self.assertFalse(legacy.exists())
+        self.assertEqual(saved.read_bytes(), original)
+        self.assertEqual((m.PROFILE / "qzym-ssh.sh").read_bytes(), (m.SCRIPT / "record.sh").read_bytes())
 
     def test_status_and_update_guard(self):
         m.atomic(m.ACTIVE, "abc123")
@@ -213,6 +233,8 @@ class Lifecycle(unittest.TestCase):
             for name in (
                 "agent/agent.py",
                 "agent/access.py",
+                "agent/dashboard.py",
+                "agent/recorder.py",
                 "web/index.html",
                 "web/assets/bundle.js",
             ):
@@ -236,6 +258,9 @@ class Lifecycle(unittest.TestCase):
             m.R.mkdir()
             m.restore(archive, False)
             self.assertEqual(m.ACTIVE.read_text(), release)
+            for name in ("dashboard.py", "recorder.py"):
+                self.assertEqual((m.OPT / name).read_text(), "test")
+                self.assertEqual((m.OPT / name).stat().st_mode & 0o777, 0o644)
             self.assertTrue((m.DATA / "main.db").exists())
             self.assertTrue((m.HOST / "events.db").exists())
             self.assertFalse((m.HOST / "lease.json").exists())

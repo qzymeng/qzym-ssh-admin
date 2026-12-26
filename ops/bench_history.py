@@ -14,6 +14,8 @@ def run(root, size):
     agent.ROOT = access.ROOT = root
     agent.DB = root / "events.db"
     agent.FLAG = root / "record"
+    if hasattr(agent, "dashboard"):
+        agent.dashboard.DISPLAYS = root / "displays"
     agent.initialize()
     with closing(agent.connect()) as db, db:
         db.executemany(

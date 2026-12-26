@@ -1,5 +1,6 @@
 import os, sys, sqlite3, subprocess, time, re, json, socketserver, threading, shutil, traceback
 from pathlib import Path
+import dashboard
 from access import (
     ROOT,
     run,
@@ -47,6 +48,7 @@ def initialize():
         """)
         with locked():
             import_retained(db)
+            refresh_displays(db)
         publish_policy(policy(db))
 
 
@@ -54,6 +56,85 @@ def ssh_users():
     import pwd
 
     return sorted({u.pw_name for u in pwd.getpwall() if u.pw_shell.endswith("/bash")})
+
+
+def display_account(name):
+    import pwd
+
+    if isinstance(name, str) and name and "\0" not in name:
+        try:
+            user = pwd.getpwnam(name)
+            if (
+                user.pw_shell.endswith("/bash")
+                and pwd.getpwuid(user.pw_uid).pw_name == name
+            ):
+                return user.pw_uid
+        except KeyError:
+            pass
+    raise ValueError("请指定有效的 Bash 账号")
+
+
+def publish_display(item):
+    import tempfile
+
+    folder = dashboard.DISPLAYS
+    path = folder / str(item["uid"])
+    if item["mode"] == "original":
+        path.unlink(missing_ok=True)
+        return
+    folder.mkdir(exist_ok=True)
+    folder.chmod(0o711)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(json.dumps(item, ensure_ascii=False).encode())
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o400)
+            os.fchown(stream.fileno(), item["uid"], -1)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def refresh_displays(db):
+    active = set()
+    for row in db.execute("SELECT value FROM state WHERE name GLOB 'display:*'"):
+        item = json.loads(row[0])
+        try:
+            uid = display_account(item["username"])
+        except ValueError:
+            continue
+        if uid == item["uid"]:
+            publish_display(item)
+            active.add(str(uid))
+    for path in dashboard.DISPLAYS.glob("*"):
+        if path.name.isdecimal() and path.name not in active:
+            path.unlink()
+
+
+def display(db, name, changes=None):
+    uid = display_account(name)
+    key = "display:" + name
+    item = dict(username=name, uid=uid, mode="original", text="")
+    if changes is None:
+        row = db.execute("SELECT value FROM state WHERE name=?", (key,)).fetchone()
+        if row and (saved := json.loads(row[0]))["uid"] == uid:
+            item = saved
+    else:
+        if type(changes.get("uid")) is not int or changes["uid"] != uid:
+            raise ValueError("主机账号已变更，请重新选择")
+        mode, text = changes.get("mode"), changes.get("text")
+        dashboard.validate_display(mode, text)
+        item.update(mode=mode, text=text)
+        if mode == "original":
+            db.execute("DELETE FROM state WHERE name=?", (key,))
+        else:
+            db.execute(
+                "INSERT OR REPLACE INTO state VALUES(?,?)", (key, json.dumps(item))
+            )
+        publish_display(item)
+        db.commit()
+    return dict(item, original=dashboard.original_mode(uid))
 
 
 def publish_policy(p):
@@ -412,6 +493,10 @@ def dispatch(op, d):
         if op == "hostAccounts":
             with locked():
                 return inventory()
+        if op in ("loginDisplay", "setLoginDisplay"):
+            with locked():
+                changes = d if op == "setLoginDisplay" else None
+                return display(db, d.get("username"), changes)
         if op == "reusable":
             with locked():
                 return reusable(d.get("allowAdmin") is True)
@@ -421,6 +506,11 @@ def dispatch(op, d):
                     purge_account(d)
                 else:
                     remove_account(d)
+                if not d.get("archived"):
+                    db.execute(
+                        "DELETE FROM state WHERE name=?", ("display:" + d["username"],)
+                    )
+                    (dashboard.DISPLAYS / str(d["uid"])).unlink(missing_ok=True)
                 p = policy(db)
                 if (
                     not d.get("archived")

@@ -324,6 +324,27 @@ export function build(env, call = agent, path = "/data/main.db") {
       res.json(data);
     });
   }
+  app.get("/api/loginDisplay", permit("loginDisplay"), async (req, res) => {
+    const { username } = req.query;
+    if (typeof username !== "string" || !username) throw Error("请选择主机账号");
+    const display = await call("loginDisplay", { username });
+    if (!can(req.session, "loginDisplay")) return res.sendStatus(403);
+    res.json(display);
+  });
+  app.post("/api/loginDisplay", permit("loginDisplay"), async (req, res) => {
+    const { username, uid, mode, text } = req.body;
+    if (typeof username !== "string" || !username || !Number.isSafeInteger(uid) ||
+        uid < 0 || !["original", "text", "panel", "off"].includes(mode) ||
+        typeof text !== "string" || text.length > 1500 ||
+        /[\p{C}\p{Zl}\p{Zp}]/u.test(text.replaceAll("\n", "")) ||
+        (mode === "text" && !text.trim()) ||
+        (["off", "original"].includes(mode) && text))
+      throw Error("登录显示参数无效，请使用 1500 字以内的纯文本");
+    const target = { username, uid, mode };
+    const result = await audited(req.session.user, "loginDisplay", target, () =>
+      call("setLoginDisplay", { ...target, text }));
+    res.json(result);
+  });
   app.get("/api/hostAccounts", permit("hostAccounts"), async (req, res) => {
     const rows = await call("hostAccounts", {});
     if (!can(req.session, "hostAccounts")) return res.sendStatus(403);

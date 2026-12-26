@@ -153,6 +153,20 @@ test("upgrade only adds creation options once to an admin with existing create a
   );
   db.close();
 });
+test("login display rights migrate once, only to a full administrator", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE sessions(body TEXT)");
+  const full = accounts(db, new Set(["owner"])).current("owner").permissions;
+  const old = full.filter((p) => p !== "loginDisplay");
+  db.prepare("UPDATE roles SET grants=? WHERE id IN ('admin','operator')").run(JSON.stringify(old));
+  db.exec("PRAGMA user_version=6");
+  const next = accounts(db, new Set());
+  assert.deepEqual(next.current("owner").permissions, full);
+  assert.deepEqual(next.roles().find((r) => r.id === "operator").permissions, old);
+  db.prepare("UPDATE roles SET grants=? WHERE id='admin'").run(JSON.stringify(old));
+  assert.deepEqual(accounts(db, new Set()).current("owner").permissions, old);
+  db.close();
+});
 test("host account rights migrate once and only to a full administrator", () => {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE sessions(body TEXT)");

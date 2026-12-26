@@ -41,6 +41,7 @@ export const catalog = [
     [
       ["settings", "查看系统与录制设置"],
       ["policy", "修改录制与清理策略", "settings", true],
+      ["loginDisplay", "管理 SSH 登录显示", "settings", true],
       ["clean", "执行数据清理", "settings", true],
       ["check", "检查管理数据库", "settings"],
     ],
@@ -132,10 +133,12 @@ export function roleStore(db) {
     db.exec("PRAGMA user_version=4");
   }
   const read = db.prepare("SELECT * FROM roles WHERE id=?");
-  if (db.prepare("PRAGMA user_version").get().user_version < 6) {
+  const version = db.prepare("PRAGMA user_version").get().user_version;
+  if (version < 7) {
     const previous = JSON.parse(read.get("admin").grants);
-    const added = ["reuseAccount", "purgeAccount"];
-    if (db.prepare("PRAGMA user_version").get().user_version < 5)
+    const added = ["loginDisplay"];
+    if (version < 6) added.push("reuseAccount", "purgeAccount");
+    if (version < 5)
       added.push("hostAccounts", "removeAccount");
     // Only migrate an unrestricted built-in administrator. Respect narrowed roles.
     if (
@@ -146,7 +149,7 @@ export function roleStore(db) {
         "UPDATE roles SET grants=?,revision=revision+1 WHERE id='admin'",
       ).run(JSON.stringify(all));
     }
-    db.exec("PRAGMA user_version=6");
+    db.exec("PRAGMA user_version=7");
   }
   const removeSessions = db.prepare(
     "DELETE FROM sessions WHERE json_extract(body,'$.user') IN (SELECT id FROM members WHERE role=?)",

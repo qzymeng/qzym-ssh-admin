@@ -66,7 +66,7 @@ host = dict(
     ),
     sshUsers=["root", "ai-readonly"],
     health=dict(ssh="active", journal="运行中", storage="正常"),
-    policy=dict(record=False, mb=1024, days=30, reserve=128),
+    policy=dict(record=False, mb=1024, days=30, reserve=128, overrides={}),
     database=dict(version="3", bytes=1024),
     bytes=80000,
     free=90000000,
@@ -87,6 +87,20 @@ host = dict(
 
 def route(r):
     name = r.request.url.split("?")[0].split("/")[-1]
+    if name == "loginDisplay":
+        if r.request.method == "POST":
+            item = r.request.post_data_json
+            assert item["username"] == "ai-readonly" and item["uid"] == 1002
+            assert (item["mode"], item["text"]) in [
+                ("text", "测试登录\n$(id)"), ("original", "")
+            ]
+            r.fulfill(json=dict(item, original="off"))
+        else:
+            username = parse_qs(urlparse(r.request.url).query)["username"][0]
+            root = username == "root"
+            r.fulfill(json=dict(username=username, uid=0 if root else 1002,
+                                mode="original", original="panel" if root else "off", text=""))
+        return
     if name == "hostAccounts":
 
         def account(user, uid, shell="/bin/bash", reason="", managed=False):
@@ -496,6 +510,20 @@ with (
                 page.wait_for_timeout(450)
             if label == "系统设置":
                 page.get_by_text("SSH 账号录制").first.wait_for(timeout=3000)
+                card = page.locator(".login-display")
+                card.get_by_text("原始显示 · QZYM 动态面板").wait_for()
+                card.locator(".el-select").first.click()
+                page.get_by_role("option", name="ai-readonly").click()
+                card.get_by_text("原始显示 · 不显示").wait_for()
+                card.locator(".el-select").last.click()
+                page.get_by_role("option", name="仅显示文本").click()
+                card.locator("textarea").fill("测试登录\n$(id)")
+                card.screenshot(path=f".play/login-{width}.png")
+                for action, toast in [("保存显示", "已保存登录显示"), ("恢复原始", "已恢复原始显示")]:
+                    card.get_by_role("button", name=action).click()
+                    page.get_by_role("button", name="确认", exact=True).click()
+                    page.get_by_text(toast, exact=True).wait_for()
+                assert card.locator("textarea").count() == 0
             if label == "角色权限":
                 page.get_by_role("checkbox", name="管理角色权限").wait_for()
                 assert page.get_by_role("checkbox", name="管理角色权限").is_disabled()

@@ -24,6 +24,7 @@ import HostAccounts from "./HostAccounts.vue";
 import Grants from "./Grants.vue";
 import Roles from "./Roles.vue";
 import RecordingPolicy from "./RecordingPolicy.vue";
+import LoginDisplay from "./LoginDisplay.vue";
 import { io } from "socket.io-client";
 import { api, date, duration } from "./api";
 import { defineAsyncComponent } from "vue";
@@ -142,6 +143,7 @@ const actions: Record<string, string> = {
   disconnect: "断开会话",
   clean: "清理数据",
   policy: "调整策略",
+  loginDisplay: "修改登录显示",
   check: "数据库检查",
 };
 const auth = new URLSearchParams(location.search).get("auth");
@@ -748,6 +750,11 @@ function bytes(n: number) {
               >
             </section>
             <div>
+              <LoginDisplay
+                v-if="can('loginDisplay')"
+                :users="data.sshUsers"
+                :initial-user="accountSearch"
+              />
               <section>
                 <h3>本机服务</h3>
                 <p v-for="(v, k) in data.health" :key="k">{{ k }} · {{ v }}</p>
