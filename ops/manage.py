@@ -419,6 +419,9 @@ def activate(release, *, rollback=False):
         atomic(OPT / name, helper.read_text(), 0o644)
     for name in ("agent.py", "access.py"):
         atomic(OPT / name, (folder / "agent" / name).read_text())
+    activity = folder / "agent/activity.py"
+    if activity.exists():
+        atomic(OPT / "activity.py", activity.read_text())
     system()
     agent_check()
     try:

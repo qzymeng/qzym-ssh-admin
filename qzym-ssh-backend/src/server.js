@@ -9,6 +9,7 @@ import { Server } from "socket.io";
 import { pathToFileURL } from "node:url";
 import { accounts, directory, logtoName } from "./accounts.js";
 import { exportRecording } from "./export.js";
+import { exportHistory } from "./history.js";
 import { catalog } from "./roles.js";
 
 export function agent(op, data) {
@@ -277,6 +278,9 @@ export function build(env, call = agent, path = "/data/main.db") {
   });
   app.post("/api/export", permit("export"), (req, res) =>
     exportRecording(req, res, call, db, log, valid),
+  );
+  app.post("/api/exportHistory", permit("exportHistory"), (req, res) =>
+    exportHistory(req, res, call, db, log, valid),
   );
   app.get("/api/operations", permit("operations"), (req, res) =>
     res.json(

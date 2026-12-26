@@ -58,6 +58,19 @@ def sessions():
         leader = fields.get("Leader", "")
         if not leader.isdecimal():
             continue
+        # systemd session IDs need not equal the kernel audit session ID.
+        audit_id = fields.get("Audit", "")
+        if not audit_id.isdecimal() or audit_id in ("0", "4294967295"):
+            try:
+                audit_id = Path("/proc", leader, "sessionid").read_text().strip()
+            except OSError:
+                audit_id = ""
+        mono = fields.get("TimestampMonotonic", "")
+        since = (
+            int(time.time() - time.monotonic() + int(mono) / 1000000)
+            if mono.isdecimal()
+            else 0
+        )
         processes = (
             run("ps", "-t", tty, "-o", "pid,ppid,stat,comm", check=False)
             if re.fullmatch("pts/[0-9]+", tty)
@@ -73,6 +86,10 @@ def sessions():
                 start=fields.get("Timestamp"),
                 state=fields.get("State"),
                 leader=leader,
+                auditId=audit_id
+                if audit_id.isdecimal() and audit_id != "4294967295"
+                else "",
+                since=since,
                 processes=processes[:4096],
             )
         )

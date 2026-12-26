@@ -24,6 +24,21 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
     async (op, data) => {
       calls++;
       if (unavailable) throw Error("Agent offline");
+      if (op === "history_snapshot") {
+        assert.equal(data.user, "ai-002");
+        assert.equal(data.ses, "44");
+        assert.equal(data.offset, undefined);
+        return { total: 201, until: 201 };
+      }
+      if (op === "history_export") {
+        assert.equal(data.until, 201);
+        assert.equal(data.user, "ai-002");
+        assert.equal(data.ses, "44");
+        return Array.from({length: Math.min(200, 201-data.after)}, (_,i) => ({
+          id: data.after+i+1, ts: 100, type:"exec", user:"ai-002",
+          detail:'=test,"data"', audit:{ses:"44",cwd:"/tmp/工作",tty:"(none)"}
+        }));
+      }
       if (op === "snapshot") {
         if (data.rec === "missing") throw Error("录像已被清理");
         return {
@@ -222,6 +237,17 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.doesNotMatch(await (await request("operations")).text(), /no-log/);
   assert.equal(calls, 2);
   const post = (path, body) => request(path, env.ORIGIN, body);
+  const auditQuery = {user:"ai-002",ses:"44",zone:"Asia/Shanghai",q:"private-search",offset:200};
+  const csv = await post("exportHistory",auditQuery);
+  assert.equal(csv.status,200);
+  assert.match(csv.headers.get("content-disposition"), /audit-ai-002-\d+\.csv/);
+  const lines = (await csv.text()).trimEnd().split("\r\n");
+  assert.equal(lines.length,202);
+  assert.match(lines[201], /08:01:40.*"\t=test,""data""".*\/tmp\/工作.*"201"$/);
+  const operations = await (await request("operations")).text();
+  assert.doesNotMatch(operations,/private-search/);
+  assert.match(operations,/成功 · 201 条/);
+  assert.equal((await post("exportHistory",{ses:"51"})).status,400);
   const display = { username: "root", uid: 0, mode: "text", text: "private-login-message\n$(id)" };
   assert.deepEqual(await (await request("loginDisplay?username=root")).json(), { username: "root" });
   assert.deepEqual(await (await post("loginDisplay", { ...display, path: "/tmp/x" })).json(), display);
@@ -454,6 +480,7 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   );
   login("guest");
   const restricted = await (await request("overview")).json();
+  assert.equal((await post("exportHistory",auditQuery)).status,403);
   assert.equal((await request("loginDisplay?username=root")).status, 403);
   assert.equal((await post("loginDisplay", display)).status, 403);
   assert.equal(restricted.sessionCount, 1);

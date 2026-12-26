@@ -18,7 +18,7 @@ const props = defineProps<{
   permissions: string[];
   now: number;
 }>();
-const emit = defineEmits(["refresh", "history"]);
+const emit = defineEmits(["refresh", "history", "activity"]);
 const can = (key: string) => props.permissions.includes(key);
 const rows = computed(() => props.account?.items ?? []);
 const filter = ref(props.initialSearch ?? "");
@@ -254,6 +254,7 @@ function active(row: Grant) {
             v-if="row.note"
             >{{ row.note }}</small
           >
+          <el-button v-if="can('history')" link type="primary" @click="emit('activity', row)">操作记录</el-button>
         </div>
         <el-tag
           :disable-transitions="true"

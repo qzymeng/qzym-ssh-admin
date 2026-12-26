@@ -19,6 +19,7 @@ export const catalog = [
       ["frames", "实时旁观与录像回放"],
       ["export", "导出录像", "frames", true],
       ["history", "查看审计记录"],
+      ["exportHistory", "导出审计记录", "history", true],
       ["operations", "查看操作日志"],
     ],
   ],
@@ -134,9 +135,10 @@ export function roleStore(db) {
   }
   const read = db.prepare("SELECT * FROM roles WHERE id=?");
   const version = db.prepare("PRAGMA user_version").get().user_version;
-  if (version < 7) {
+  if (version < 8) {
     const previous = JSON.parse(read.get("admin").grants);
-    const added = ["loginDisplay"];
+    const added = ["exportHistory"];
+    if (version < 7) added.push("loginDisplay");
     if (version < 6) added.push("reuseAccount", "purgeAccount");
     if (version < 5)
       added.push("hostAccounts", "removeAccount");
@@ -149,7 +151,7 @@ export function roleStore(db) {
         "UPDATE roles SET grants=?,revision=revision+1 WHERE id='admin'",
       ).run(JSON.stringify(all));
     }
-    db.exec("PRAGMA user_version=7");
+    db.exec("PRAGMA user_version=8");
   }
   const removeSessions = db.prepare(
     "DELETE FROM sessions WHERE json_extract(body,'$.user') IN (SELECT id FROM members WHERE role=?)",

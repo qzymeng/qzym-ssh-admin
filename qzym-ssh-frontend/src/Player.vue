@@ -21,7 +21,7 @@ import { ElMessage } from "element-plus";
 import { Download, ArrowDown } from "@element-plus/icons-vue";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { api, duration } from "./api";
+import { api, downloadFile, duration } from "./api";
 const props = defineProps<{ row: any; canExport: boolean }>(),
   box = ref(),
   playing = ref(true),
@@ -67,30 +67,11 @@ async function download(format: string) {
   if (downloading.value) return;
   downloading.value = true;
   try {
-    const response = await fetch("/api/export", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        rec: props.row.rec,
-        format,
-        zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      }),
+    await downloadFile("export", {
+      rec: props.row.rec,
+      format,
+      zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
-    if (response.status === 401) window.dispatchEvent(new Event("expired"));
-    const filename = response.headers
-      .get("Content-Disposition")
-      ?.match(/filename="([\w.-]+)"/)?.[1];
-    if (!response.ok || !filename) {
-      const msg = await response.json().catch(() => null);
-      throw Error(msg?.error || "导出失败，请检查登录状态和权限");
-    }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
   } catch (e: any) {
     ElMessage.error(
       e instanceof TypeError ? "导出中断，请重新下载" : e.message,

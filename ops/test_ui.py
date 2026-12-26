@@ -35,6 +35,8 @@ host = dict(
     sessions=[
         dict(
             id="7",
+            auditId="42",
+            since=now - 300,
             key="7-10",
             user="root",
             tty="pts/1",
@@ -87,6 +89,25 @@ host = dict(
 
 def route(r):
     name = r.request.url.split("?")[0].split("/")[-1]
+    if name == "exportHistory":
+        data = r.request.post_data_json
+        assert data["user"] == "root" and data["ses"] == "42" and data["start"] == now - 300
+        r.fulfill(body="测试导出", headers={"Content-Disposition": 'attachment; filename="audit-root.csv"'})
+        return
+    if name == "history":
+        query = parse_qs(urlparse(r.request.url).query)
+        if query.get("ses") == ["42"]:
+            assert query["user"] == ["root"]
+            r.fulfill(json=[dict(id=1, ts=now, user="root", type="exec", detail="git status",
+                                 audit=dict(tty="(none)", ses="42", cwd="/opt/app", pid="128"))])
+        elif query.get("ai") == ["1"] or query.get("user") == ["ai-003"]:
+            r.fulfill(json=[dict(id=i, ts=now-i, user="ai-003", type="exec", detail=cmd,
+                                audit=dict(tty="(none)", ses="91", pid=str(220-i), cwd="/home/ai-003/project",
+                                           euid="0" if i == 2 else "1002", auid="1002"))
+                            for i,cmd in enumerate(["git status", "ls -la /opt", "systemctl restart …", "bash -c …"])])
+        else:
+            r.fulfill(json=[dict(id=1,ts=now, user="tester", type="failed", detail="event-8")])
+        return
     if name == "loginDisplay":
         if r.request.method == "POST":
             item = r.request.post_data_json
@@ -258,7 +279,6 @@ def route(r):
                     result="成功",
                 )
             ],
-            "history": [dict(ts=now, user="tester", type="failed", detail="event-8")],
             "frames": [
                 dict(
                     id=1,
@@ -375,12 +395,26 @@ with (
                 page.get_by_text("权限已更新", exact=True).wait_for(timeout=4000)
             else:
                 page.locator("h1").filter(has_text=label).wait_for(timeout=3000)
-            if label in ("操作日志", "审计记录"):
-                expected = (
-                    ["tester", "导出录像", "job-7", "成功"]
-                    if label == "操作日志"
-                    else ["登录失败", "tester", "event-8"]
-                )
+            if label == "在线会话":
+                page.get_by_role("button", name="操作记录").first.click()
+                page.get_by_text("git status", exact=True).wait_for(timeout=4000)
+                with page.expect_download(timeout=6000) as download:
+                    page.get_by_role("button", name="导出全部匹配 CSV").click()
+                assert download.value.suggested_filename == "audit-root.csv"
+                if width < 780:
+                    page.locator(".mobile").click()
+                page.locator("nav button").filter(has_text="在线会话").click()
+            if label == "审计记录":
+                event = page.locator(".events article").first
+                event.get_by_text("event-8").wait_for(timeout=4000)
+                assert "tester" in event.inner_text() and "登录失败" in event.inner_text()
+                page.get_by_role("button", name="仅看 ai-* 账号").click()
+                page.get_by_text("git status", exact=True).wait_for(timeout=4000)
+                assert page.get_by_text("以 root 执行").count() == 1
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                page.screenshot(path=f".play/activity-{width}.png", full_page=True)
+            if label == "操作日志":
+                expected = ["tester", "导出录像", "job-7", "成功"]
                 row = page.locator(".el-table__body tr").first
                 row.get_by_text("tester", exact=True).wait_for(timeout=4000)
                 assert row.locator("td").all_inner_texts()[1:] == expected
@@ -508,6 +542,11 @@ with (
                 page.get_by_text("mock-three", exact=True).wait_for(timeout=4000)
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(450)
+                page.locator(".grant").filter(has_text="ai-003").get_by_role("button", name="操作记录").click()
+                page.get_by_text("git status", exact=True).wait_for(timeout=4000)
+                assert page.get_by_placeholder("精确账号").input_value() == "ai-003"
+                page.get_by_text("审计会话 91", exact=True).first.click()
+                page.get_by_text("审计会话 91 · 程序与文件").wait_for(timeout=4000)
             if label == "系统设置":
                 page.get_by_text("SSH 账号录制").first.wait_for(timeout=3000)
                 card = page.locator(".login-display")

@@ -21,6 +21,7 @@ import {
 } from "@element-plus/icons-vue";
 import Members from "./Members.vue";
 import HostAccounts from "./HostAccounts.vue";
+import History from "./History.vue";
 import Grants from "./Grants.vue";
 import Roles from "./Roles.vue";
 import RecordingPolicy from "./RecordingPolicy.vue";
@@ -83,11 +84,13 @@ const page = ref(0),
   busy = ref(false),
   mobile = ref(false),
   last = ref("");
-const history = ref<any[]>([]),
-  logs = ref<any[]>([]),
-  kind = ref(""),
-  query = ref(""),
-  offset = ref(0),
+const history = ref<InstanceType<typeof History>>();
+const scope = ref<{user?: string, ses?: string, since?: number, type?: string}>({});
+function activities(row: any) {
+  go(5);
+  scope.value = {user: row.user, ses: row.auditId, since: row.since, type: row.type};
+}
+const logs = ref<any[]>([]),
   filter = ref(""),
   selected = ref<any[]>([]);
 const hostAccounts = ref<InstanceType<typeof HostAccounts>>();
@@ -116,15 +119,6 @@ const grants = computed(() => data.value?.account?.items ?? []),
       [s.user, s.ip, s.tty].join(" ").includes(filter.value),
     ),
   );
-const types: Record<string, string> = {
-  success: "登录成功",
-  failed: "登录失败",
-  logout: "退出",
-  exec: "程序执行",
-  file: "文件变更",
-  grant: "临时授权",
-  account: "主机账号",
-};
 const actions: Record<string, string> = {
   login: "后台登录",
   nickname: "设置昵称",
@@ -133,6 +127,7 @@ const actions: Record<string, string> = {
   logout: "退出登录",
   play: "查看录像",
   export: "导出录像",
+  exportHistory: "导出审计记录",
   on: "普通授权",
   "on-admin": "管理员授权",
   off: "回收权限",
@@ -158,7 +153,7 @@ function expired() {
   data.value = null;
   player.value = null;
   details.value = null;
-  history.value = [];
+  scope.value = {};
   logs.value = [];
   socket.disconnect();
 }
@@ -200,33 +195,22 @@ async function refresh() {
 async function records() {
   try {
     if (page.value === 6) logs.value = await api("operations");
-    else
-      history.value = await api(
-        "history?" +
-          new URLSearchParams({
-            type: kind.value,
-            q: query.value,
-            offset: String(offset.value),
-          }),
-      );
+    else if (page.value === 5) history.value?.load();
   } catch (e: any) {
     ElMessage.error(e.message);
   }
 }
 function go(n: number) {
   if (!visible(n)) return;
+  scope.value = {};
   accountSearch.value = "";
   page.value = n;
   mobile.value = false;
   filter.value = "";
   selected.value = [];
 }
-function historyPage(start: number) {
-  offset.value = start;
-  records();
-}
 watch(page, (n) => {
-  if (n === 5 || n === 6) historyPage(0);
+  if (n === 6) records();
 });
 onMounted(async () => {
   try {
@@ -569,13 +553,13 @@ function bytes(n: number) {
               <el-table-column
                 prop="tty"
                 label="终端"
-                width="90"
-              /><el-table-column
+                width="104"
+              ><template #default="{ row }">{{ row.tty || "无终端" }}</template></el-table-column><el-table-column
                 label="登录时间"
                 prop="start"
                 min-width="200"
               />
-              <el-table-column label="操作" width="205" fixed="right"
+              <el-table-column label="操作" width="260" fixed="right"
                 ><template #default="{ row }">
                   <el-button link type="primary" @click="details = row"
                     >详情</el-button
@@ -586,7 +570,8 @@ function bytes(n: number) {
                     @click="player = recording(row)"
                     >实时旁观</el-button
                   >
-                  <small v-if="audit && !recording(row)">未录制</small
+                  <small v-if="audit && !recording(row)">无录像</small>
+                  <el-button v-if="can('history')" link type="primary" @click="activities(row)">操作记录</el-button
                   ><el-button
                     v-if="can('root') || (operate && row.user !== 'root')"
                     link
@@ -605,10 +590,8 @@ function bytes(n: number) {
             :permissions="user.permissions"
             :now="now"
             @refresh="refresh"
-            @history="
-              kind = 'grant';
-              go(5);
-            "
+            @history="activities({ type: 'grant' })"
+            @activity="activities({ user: $event.username, since: $event.start })"
           />
           <HostAccounts
             v-if="page === 3 && can('hostAccounts')"
@@ -657,51 +640,16 @@ function bytes(n: number) {
               ></el-table
             >
           </section>
-          <section v-if="page === 5 || page === 6">
-            <div v-if="page === 5" class="line">
-              <el-select
-                clearable
-                v-model="kind"
-                placeholder="全部事件"
-                style="width: 150px"
-                ><el-option
-                  v-for="(v, k) in types"
-                  :key="k"
-                  :value="k"
-                  :label="v"
-              /></el-select>
-              <el-input
-                style="width: 205px"
-                clearable
-                v-model="query"
-                placeholder="用户 / IP / 程序"
-                @keyup.enter="historyPage(0)"
-              />
-              <el-button type="primary" @click="historyPage(0)">查询</el-button>
-            </div>
-            <p v-if="page === 5">
-              程序和文件事件按系统审计规则采集。success 和 exit
-              表示系统调用结果，无法据此判断命令最终结果。
-            </p>
-            <h3 v-else>最近 500 次管理操作</h3>
-            <el-table :key="page" :data="page === 5 ? history : logs">
+          <History v-if="page === 5 && can('history')" ref="history" :scope="scope" :can-export="can('exportHistory')" :health="data.health" />
+          <section v-if="page === 6">
+            <h3>最近 500 次管理操作</h3>
+            <el-table :data="logs">
               <el-table-column label="时间" width="180" :formatter="(row: any) => date(row.ts)" />
-              <template v-if="page === 5">
-                <el-table-column label="事件" width="100" :formatter="(row: any) => types[row.type]" />
-                <el-table-column label="用户" prop="user" width="120" />
-                <el-table-column label="内容" prop="detail" min-width="260" />
-              </template>
-              <template v-else>
-                <el-table-column label="管理员" prop="actor" min-width="120" />
-                <el-table-column label="操作" width="120" :formatter="(row: any) => actions[row.action]" />
-                <el-table-column label="详情" prop="detail" min-width="150" />
-                <el-table-column label="状态" prop="result" width="120" />
-              </template>
+              <el-table-column label="管理员" prop="actor" min-width="120" />
+              <el-table-column label="操作" width="120" :formatter="(row: any) => actions[row.action]" />
+              <el-table-column label="详情" prop="detail" min-width="150" />
+              <el-table-column label="状态" prop="result" width="120" />
             </el-table>
-            <template v-if="page === 5">
-              <el-button :disabled="!offset" @click="historyPage(offset - 200)">上一页</el-button>
-              <el-button :disabled="history.length < 200" @click="historyPage(offset + 200)">下一页</el-button>
-            </template>
           </section>
           <div v-if="page === 7 && can('settings')" class="grid">
             <section>

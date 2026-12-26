@@ -108,6 +108,72 @@ class Agent(unittest.TestCase):
         agent.dispatch("clean", {})
         self.assertEqual(agent.dispatch("history", {}), [])
 
+    def test_no_tty_session_uses_audit_id_not_logind_id(self):
+        fields = "Service=sshd\nName=ai-002\nLeader=912\nAudit=37\nTimestampMonotonic=8000000"
+        with patch.object(access, "run", side_effect=["860 1001 ai-002", fields]), patch.object(
+            access.time, "time", return_value=150
+        ), patch.object(access.time, "monotonic", return_value=11):
+            session = access.sessions()[0]
+        self.assertEqual(session["auditId"], "37")
+        self.assertEqual(session["id"], "860")
+        self.assertEqual(session["tty"], "")
+        self.assertEqual(session["since"], 147)
+
+    def test_activity_without_terminal(self):
+        from types import SimpleNamespace
+
+        lines = [
+            'type=SYSCALL msg=audit(120.001:5): pid=96 ppid=92 auid=1001 euid=0 ses=7 tty=(none) exe="/usr/bin/ls" success=yes exit=0 key="qzym_exec"',
+            'type=SYSCALL msg=audit(120.002:6): auid=1001 ses=71 tty=pts0 exe="/bin/bash" key="qzym_exec"',
+            'type=EXECVE msg=audit(120.002:6): argc=3 a0="bash" a1="-c" a2="password=private"',
+            'type=EXECVE msg=audit(120.001:5): argc=3 a0="ls" a1="-la" a2="/tmp"',
+            'type=CWD msg=audit(120.001:5): cwd=2F746D702FE4B8AD',
+            'type=PROCTITLE msg=audit(120.001:5): proctitle=private',
+            'type=SYSCALL msg=audit(121.002:7): auid=1001 ses=7 exe="/usr/bin/vim" key="qzym_file"',
+            'type=PATH msg=audit(121.002:7): name="/etc/" nametype=PARENT',
+            'type=PATH msg=audit(121.002:7): name="/etc/sudoers" nametype=NORMAL',
+            'type=SYSCALL msg=audit(121.002:8): auid=4294967295 key="qzym_exec"',
+        ]
+        with tempfile.TemporaryFile() as stream, agent.connect() as db, patch(
+            "pwd.getpwuid", return_value=SimpleNamespace(pw_name="ai-002")
+        ):
+            stream.write(("\n".join(lines) + "\n").encode())
+            stream.seek(0)
+            for item in agent.activity.records(stream):
+                agent.audit(db, item)
+            self.assertNotIn("private", str(list(db.iterdump())))
+            agent.event(db, 110, "exec", "ai-002", 'exe="/bin/cat" ses=7 tty=pts0')
+            agent.event(db, 115, "exec", "ai-0020", 'exe="/bin/cat" ses=7')
+        result = agent.dispatch("history", dict(user="ai-002", ses="7"))
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result[0]["audit"]["path"], "/etc/sudoers")
+        self.assertEqual(result[1]["detail"], "ls -la /tmp")
+        self.assertEqual(result[1]["audit"]["cwd"], "/tmp/中")
+        self.assertEqual(result[1]["audit"]["tty"], "(none)")
+        self.assertEqual(result[1]["audit"]["euid"], "0")
+        self.assertEqual(result[2]["detail"], "/bin/cat")
+        self.assertEqual(agent.dispatch("history", dict(user="ai-002", ses="71"))[0]["detail"], "bash -c …")
+
+    def test_history_export_snapshot(self):
+        with agent.connect() as db:
+            for i in range(405):
+                agent.event(db, 100 + i % 2, "exec", "ai-002", "test")
+            agent.event(db, 100, "exec", "root", "test")
+            agent.event(db, 100, "exec", "ai-005", "other")
+        d = dict(ai="1", start=100, end=101, q="test")
+        snap = agent.dispatch("history_snapshot", d)
+        self.assertEqual(snap["total"], 405)
+        with agent.connect() as db:
+            agent.event(db, 100, "exec", "ai-002", "test")
+        ids = []
+        d.update(last=-1, after=0, until=snap["until"])
+        for _ in range(3):
+            rows = agent.dispatch("history_export", d)
+            ids.extend((r["ts"], r["id"]) for r in rows)
+            d.update(last=ids[-1][0], after=ids[-1][1])
+        self.assertEqual(ids, sorted(set(ids)))
+        self.assertEqual(len(ids), 405)
+
     def test_history_pages(self):
         from itertools import product
 

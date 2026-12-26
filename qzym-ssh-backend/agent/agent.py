@@ -1,6 +1,7 @@
 import os, sys, sqlite3, subprocess, time, re, json, socketserver, threading, shutil, traceback
 from pathlib import Path
 import dashboard
+import activity
 from access import (
     ROOT,
     run,
@@ -39,6 +40,8 @@ def initialize():
           id INTEGER PRIMARY KEY, ts INTEGER, type TEXT, user TEXT, detail TEXT, source TEXT UNIQUE);
         CREATE INDEX IF NOT EXISTS history ON events(type,ts);
         CREATE INDEX IF NOT EXISTS event_time ON events(ts);
+        CREATE INDEX IF NOT EXISTS event_user_time ON events(user,ts);
+        CREATE INDEX IF NOT EXISTS event_ai_time ON events(ts) WHERE user GLOB 'ai-*';
         CREATE TABLE IF NOT EXISTS frames (
           id INTEGER PRIMARY KEY, ts INTEGER, rec TEXT, user TEXT, sid TEXT, pid TEXT,
           pos INTEGER, output TEXT, source TEXT UNIQUE, timing TEXT);
@@ -288,15 +291,12 @@ def follow():
         time.sleep(5)
 
 
-def audit(db, line):
-    match = re.search(r"type=SYSCALL msg=audit\((\d+)\.\d+:(\d+)\)", line)
-    if not match:
-        return
-    fields = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line))
+def audit(db, item):
+    fields = item.get("SYSCALL", {})
     kind = fields.get("key", "").strip('"')
     if kind not in ("qzym_exec", "qzym_file"):
         return
-    # Exclude unset loginuid. Never persist argv, which may contain credentials.
+    # Use loginuid even when a command runs under sudo.
     uid = fields.get("auid", "4294967295")
     if uid == "4294967295":
         return
@@ -306,12 +306,12 @@ def audit(db, line):
         user = pwd.getpwuid(int(uid)).pw_name
     except (KeyError, ValueError):
         user = uid
-    detail = " ".join(
-        k + "=" + fields[k]
-        for k in ("exe", "comm", "tty", "ses", "success", "exit")
-        if k in fields
+    detail = activity.describe(item)
+    source = "type=SYSCALL msg=audit(" + item["key"] + ")"
+    db.execute(
+        "INSERT OR IGNORE INTO events(ts,type,user,detail,source) VALUES(?,?,?,?,?)",
+        (item["ts"], kind[5:], user, detail, source),
     )
-    event(db, int(match[1]), kind[5:], user, detail, match[0])
 
 
 def audit_loop():
@@ -319,13 +319,12 @@ def audit_loop():
     with subprocess.Popen(
         ["tail", "-n", "0", "-F", "/var/log/audit/audit.log"], stdout=subprocess.PIPE
     ) as proc:
-        for line in proc.stdout:
+        for item in activity.records(proc.stdout):
             if health.get("storage") == "暂停采集":
                 continue
             try:
-                if b"qzym_" in line:
-                    with db:
-                        audit(db, line.decode(errors="replace"))
+                with db:
+                    audit(db, item)
             except Exception:
                 health["audit"] = "审计写入异常"
     health["audit"] = "采集停止"
@@ -436,24 +435,8 @@ def dispatch(op, d):
                     )
                 ],
             )
-        if op == "history":
-            # Both indexes end in (ts, rowid), so a reverse scan handles ties.
-            kind = d.get("type", "")
-            where = "" if kind == "" else "AND type=:kind"
-            rows = db.execute(
-                f"""SELECT id,ts,type,user,detail FROM events
-                WHERE ts BETWEEN :start AND :end {where}
-                AND (user LIKE :q OR detail LIKE :q)
-                ORDER BY ts DESC,id DESC LIMIT 200 OFFSET :offset""",
-                dict(
-                    kind=kind,
-                    q="%" + d.get("q", "") + "%",
-                    start=int(d.get("start", 0)),
-                    end=int(d.get("end", 9999999999)),
-                    offset=max(0, int(d.get("offset", 0))),
-                ),
-            )
-            return list(map(dict, rows))
+        if op in ("history", "history_snapshot", "history_export"):
+            return activity.history(db, d, op)
         if op == "snapshot":
             row = db.execute(
                 """SELECT f.rec,f.user,f.sid,f.pid,i.ip,i.tty,min(f.ts) start,
