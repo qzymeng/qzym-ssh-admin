@@ -85,10 +85,13 @@ const page = ref(0),
   mobile = ref(false),
   last = ref("");
 const history = ref<InstanceType<typeof History>>();
-const scope = ref<{user?: string, ses?: string, since?: number, type?: string}>({});
+const scope = ref<{user?: string, ses?: string, since?: number, type?: string, replay?: boolean}>({});
 function activities(row: any) {
   go(5);
-  scope.value = {user: row.user, ses: row.auditId, since: row.since, type: row.type};
+  scope.value = {
+    user: row.user, ses: row.auditId, since: row.since, type: row.type,
+    replay: !!row.id && !row.tty && !recording(row),
+  };
 }
 const logs = ref<any[]>([]),
   filter = ref(""),
@@ -570,8 +573,10 @@ function bytes(n: number) {
                     @click="player = recording(row)"
                     >实时旁观</el-button
                   >
-                  <small v-if="audit && !recording(row)">无录像</small>
-                  <el-button v-if="can('history')" link type="primary" @click="activities(row)">操作记录</el-button
+                  <small v-if="audit && !recording(row) && !can('history')">无录像</small>
+                  <el-button v-if="can('history')" link type="primary" @click="activities(row)">{{
+                    !row.tty && !recording(row) ? "过程回放" : "操作记录"
+                  }}</el-button
                   ><el-button
                     v-if="can('root') || (operate && row.user !== 'root')"
                     link

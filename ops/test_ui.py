@@ -43,7 +43,9 @@ host = dict(
             ip="192.0.2.1",
             start="2026-12-25 08:10",
             state="active",
-        )
+        ),
+        dict(id="9", key="9-12", user="ai-003", tty="", auditId="91",
+             since=now-300, start="2026-12-25 08:11", ip="192.0.2.2", state="active"),
     ],
     account=dict(
         items=[
@@ -96,15 +98,22 @@ def route(r):
         return
     if name == "history":
         query = parse_qs(urlparse(r.request.url).query)
-        if query.get("ses") == ["42"]:
+        if query.get("type") and query["type"] != ["failed"]:
+            r.fulfill(json=[])
+        elif query.get("ses") == ["42"]:
             assert query["user"] == ["root"]
             r.fulfill(json=[dict(id=1, ts=now, user="root", type="exec", detail="git status",
                                  audit=dict(tty="(none)", ses="42", cwd="/opt/app", pid="128"))])
         elif query.get("ai") == ["1"] or query.get("user") == ["ai-003"]:
-            r.fulfill(json=[dict(id=i, ts=now-i, user="ai-003", type="exec", detail=cmd,
-                                audit=dict(tty="(none)", ses="91", pid=str(220-i), cwd="/home/ai-003/project",
+            commands = ["git status", "ls -la /opt", "systemctl restart nginx.service",
+                        "sudo …", "cat ./config.yml", "npm run …", "git diff", "bash -c …"]
+            r.fulfill(json=[dict(id=220-i, ts=now-5*i, user="ai-003", type="exec", detail=cmd,
+                                audit=dict(tty="(none)", ses="91", pid=str(220-i),
+                                           ppid="217" if i == 2 else "213" if i < 7 else "12",
+                                           success="no" if i == 4 else "yes", exit="-13" if i==4 else "0",
+                                           cwd="/home/ai-003/project" if i < 7 else "/home/ai-003",
                                            euid="0" if i == 2 else "1002", auid="1002"))
-                            for i,cmd in enumerate(["git status", "ls -la /opt", "systemctl restart …", "bash -c …"])])
+                            for i,cmd in enumerate(commands)])
         else:
             r.fulfill(json=[dict(id=1,ts=now, user="tester", type="failed", detail="event-8")])
         return
@@ -404,10 +413,49 @@ with (
                 if width < 780:
                     page.locator(".mobile").click()
                 page.locator("nav button").filter(has_text="在线会话").click()
+                page.get_by_role("button", name="过程回放", exact=True).click(timeout=4000)
+                replay = page.locator(".replay")
+                replay.get_by_text("git status", exact=True).wait_for(timeout=4000)
+                assert replay.locator(".command").count() == 8
+                assert replay.locator(".branch").count() == 7
+                assert "bash -c" in replay.locator(".command").first.inner_text()
+                page.locator(".el-message").first.wait_for(state="hidden", timeout=5000)
+                page.screenshot(path=f".play/replay-{width}.png", full_page=True)
+                replay.locator(".current").click()
+                assert replay.locator(".detail").evaluate(
+                    "el => el.getBoundingClientRect().bottom <= el.parentElement.getBoundingClientRect().bottom + 1"
+                )
+                replay.get_by_role("slider", name="回放进度").press("Home")
+                assert replay.locator(".command").count() == 1
+                replay.get_by_role("slider", name="回放进度").press("End")
+                assert replay.locator(".command").count() == 8
+                replay.get_by_role("button", name="root 执行 1").click()
+                assert "nginx.service" in replay.locator(".current").inner_text()
+                replay.locator(".current").click()
+                assert "父进程 217" in replay.locator(".detail").inner_text()
+                replay.get_by_role("button", name="重播").click()
+                replay.get_by_role("button", name="暂停").click()
+                assert replay.locator(".command").count() == 1
+                replay.get_by_role("button", name="下一条").click()
+                assert replay.locator(".command").count() == 2
+                replay.get_by_role("button", name="跟到最新").click()
+                assert replay.locator(".command").count() == 8
+                if width < 780:
+                    page.locator(".mobile").click()
+                page.locator("nav button").filter(has_text="在线会话").click()
             if label == "审计记录":
                 event = page.locator(".events article").first
                 event.get_by_text("event-8").wait_for(timeout=4000)
                 assert "tester" in event.inner_text() and "登录失败" in event.inner_text()
+                kind = page.locator(".activity .filters .el-select").first
+                kind.click()
+                page.get_by_role("option", name="程序执行", exact=True).click()
+                page.get_by_text("当前范围内没有审计记录").wait_for(timeout=4000)
+                kind.hover()
+                with page.expect_request("**/api/history?*", timeout=4000) as cleared:
+                    kind.locator(".el-select__clear").click(timeout=4000)
+                assert not parse_qs(urlparse(cleared.value.url).query).get("type"), cleared.value.url
+                event.get_by_text("event-8").wait_for(timeout=4000)
                 page.get_by_role("button", name="仅看 ai-* 账号").click()
                 page.get_by_text("git status", exact=True).wait_for(timeout=4000)
                 assert page.get_by_text("以 root 执行").count() == 1

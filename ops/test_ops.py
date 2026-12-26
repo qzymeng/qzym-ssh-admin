@@ -173,6 +173,16 @@ class Agent(unittest.TestCase):
             d.update(last=ids[-1][0], after=ids[-1][1])
         self.assertEqual(ids, sorted(set(ids)))
         self.assertEqual(len(ids), 405)
+        # A live insert between reads must not shift the older replay page.
+        first = agent.dispatch("history", {"user": "ai-002"})
+        with agent.connect() as db:
+            agent.event(db, 105, "exec", "ai-002", "new")
+        older = agent.dispatch("history", dict(
+            user="ai-002", beforeTs=first[-1]["ts"], beforeId=first[-1]["id"]
+        ))
+        expected = agent.dispatch("history", dict(user="ai-002", offset=201))
+        self.assertEqual(older, expected)
+        self.assertEqual(len(older), 200)
 
     def test_history_pages(self):
         from itertools import product

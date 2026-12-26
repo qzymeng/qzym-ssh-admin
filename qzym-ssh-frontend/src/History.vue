@@ -3,9 +3,16 @@ import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { Download, Search } from "@element-plus/icons-vue";
 import { api, date, downloadFile } from "./api";
+import AuditReplay, { type AuditEvent } from "./AuditReplay.vue";
 
 const props = defineProps<{
-  scope: { user?: string; ses?: string; since?: number; type?: string };
+  scope: {
+    user?: string;
+    ses?: string;
+    since?: number;
+    type?: string;
+    replay?: boolean;
+  };
   canExport: boolean;
   health?: { auditd?: string };
 }>();
@@ -18,7 +25,9 @@ const types: Record<string, string> = {
   grant: "临时授权",
   account: "主机账号",
 };
-const rows = ref<any[]>([]),
+const replay = ref(!!props.scope.replay);
+const rows = ref<AuditEvent[]>([]),
+  more = ref(false),
   page = ref(0),
   live = ref(true),
   error = ref(""),
@@ -41,7 +50,7 @@ const params = computed(() => {
     if (customEnd.value) range.end = Date.parse(customEnd.value) / 1000 + 59;
   }
   return {
-    type: kind.value,
+    type: kind.value ?? "",
     ai: ai.value ? "1" : "",
     user: user.value.trim(),
     ses: ses.value,
@@ -60,17 +69,26 @@ function filters() {
 let sequence = 0,
   timer: number,
   debounce: number;
-async function load(next = page.value) {
+async function load(
+  next = page.value,
+  mode: "refresh" | "older" | "poll" = "refresh",
+) {
   window.clearTimeout(debounce);
   const seq = ++sequence;
   loading.value = true;
   try {
     const search = new URLSearchParams();
     for (const [k, v] of Object.entries({ ...filters(), offset: next * 200 }))
-      search.set(k, String(v));
-    const data = await api("history?" + search);
-    if (seq !== sequence) return;
-    rows.value = data;
+      if (v != null && v !== "") search.set(k, String(v));
+    if (mode === "older") {
+      const last = rows.value.at(-1)!;
+      search.set("beforeTs", String(last.ts));
+      search.set("beforeId", String(last.id));
+    }
+    const data: AuditEvent[] = await api("history?" + search);
+    if (seq !== sequence || (mode === "poll" && !live.value)) return;
+    rows.value = mode === "older" ? rows.value.concat(data) : data;
+    more.value = data.length === 200;
     page.value = next;
     error.value = "";
     updated.value = new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -85,17 +103,32 @@ watch([params, period], () => {
   window.clearTimeout(debounce);
   page.value = 0;
   rows.value = [];
+  more.value = false;
   loading.value = true;
   debounce = window.setTimeout(() => load(0), 260);
 });
 watch(live, (v) => {
   if (v) load(0);
 });
+function changeView(showReplay: boolean) {
+  if (replay.value === showReplay) return;
+  replay.value = showReplay;
+  if (page.value || rows.value.length > 200) load(0);
+}
+function replaySession(row: AuditEvent) {
+  focus(row.user, row.audit?.ses);
+  q.value = "";
+  changeView(true);
+}
+function olderEvents() {
+  live.value = false;
+  load(0, "older");
+}
 onMounted(() => {
   load();
   timer = window.setInterval(() => {
     if (live.value && !page.value && !loading.value && !document.hidden)
-      load(0);
+      load(0, "poll");
   }, 5000);
 });
 onUnmounted(() => {
@@ -143,7 +176,14 @@ function terminal(tty?: string) {
 <template>
   <section class="activity">
     <div class="line top">
-      <h3>操作时间线</h3>
+      <div class="views">
+        <button :aria-pressed="!replay" @click="changeView(false)">
+          操作时间线
+        </button>
+        <button :aria-pressed="replay" @click="changeView(true)">
+          过程回放
+        </button>
+      </div>
       <el-button
         :type="ai ? 'primary' : 'default'"
         :plain="!ai"
@@ -152,7 +192,11 @@ function terminal(tty?: string) {
         >仅看 ai-* 账号</el-button
       >
       <span class="push"></span>
-      <el-switch v-model="live" active-text="自动刷新" />
+      <el-switch
+        v-if="!replay || !rows.length"
+        v-model="live"
+        active-text="自动刷新"
+      />
       <el-button
         v-if="canExport"
         type="primary"
@@ -174,7 +218,12 @@ function terminal(tty?: string) {
         "
         @keyup.enter="load(0)"
       />
-      <el-select v-model="kind" placeholder="全部事件" clearable>
+      <el-select
+        v-model="kind"
+        placeholder="全部事件"
+        clearable
+        value-on-clear=""
+      >
         <el-option
           v-for="(v, k) in types"
           :key="k"
@@ -186,7 +235,7 @@ function terminal(tty?: string) {
       <el-select v-model="period" aria-label="操作时间">
         <el-option
           v-if="scope.since"
-          label="从本次登录或授权起"
+          :label="scope.ses !== undefined ? '本次登录以来' : '本次授权以来'"
           value="since"
         />
         <el-option label="全部时间" value="all" />
@@ -231,7 +280,7 @@ function terminal(tty?: string) {
       :closable="false"
       :title="error || 'auditd 未运行，操作记录可能不完整'"
     />
-    <p>
+    <p v-if="!replay">
       无终端也可查看程序启动。文件审计范围为 /etc/ssh 和
       /etc/sudoers。省略号表示参数已隐藏，系统调用成功不代表命令最终成功。
     </p>
@@ -241,7 +290,16 @@ function terminal(tty?: string) {
         >查看该账号全部会话</el-button
       >
     </div>
-    <div class="events">
+    <AuditReplay
+      v-else-if="replay"
+      :rows="rows"
+      :types="types"
+      :more="more"
+      :loading="loading"
+      v-model:live="live"
+      @older="olderEvents"
+    />
+    <div v-else class="events">
       <article
         v-for="row in rows"
         :key="row.id"
@@ -268,6 +326,12 @@ function terminal(tty?: string) {
             <div class="meta">
               <button
                 v-if="row.audit.ses && row.audit.ses !== '4294967295'"
+                @click="replaySession(row)"
+              >
+                回放此会话
+              </button>
+              <button
+                v-if="row.audit.ses && row.audit.ses !== '4294967295'"
                 @click="focus(row.user, row.audit.ses)"
               >
                 审计会话 {{ row.audit.ses }}
@@ -285,7 +349,7 @@ function terminal(tty?: string) {
         </div>
       </article>
     </div>
-    <div class="line pager">
+    <div v-if="!replay" class="line pager">
       <el-button :disabled="!page || loading" @click="load(page - 1)"
         >上一页</el-button
       >
@@ -301,6 +365,28 @@ function terminal(tty?: string) {
 <style scoped>
 .activity {
   container-type: inline-size;
+}
+.views {
+  display: flex;
+  padding: 3px;
+  background: #eff4f7;
+  border-radius: 8px;
+}
+.views button {
+  background: transparent;
+  border: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: #516a7b;
+  cursor: pointer;
+  font: inherit;
+  white-space: nowrap;
+}
+.views button[aria-pressed="true"] {
+  color: #106e64;
+  font-weight: 600;
+  background: white;
+  box-shadow: 0 1px 4px #12364920;
 }
 .top,
 .custom,
@@ -438,8 +524,11 @@ summary {
     grid-template-columns: auto auto;
     justify-content: space-between;
   }
-  .top h3 {
-    white-space: nowrap;
+  .views {
+    grid-column: 1/-1;
+  }
+  .views button {
+    flex: 1;
   }
   .top .el-button {
     margin: 0;

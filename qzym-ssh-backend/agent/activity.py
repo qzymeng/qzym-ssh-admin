@@ -202,6 +202,9 @@ def history(db, d, mode):
         order = "ts,id"
     else:
         order = "ts DESC,id DESC"
+        if d.get("beforeId"):
+            args.update(before_ts=int(d["beforeTs"]), before_id=int(d["beforeId"]))
+            where.append("(ts,id)<(:before_ts,:before_id)")
     args["offset"] = max(0, int(d.get("offset", 0))) if mode == "history" else 0
     sql = "SELECT id,ts,type,user,detail FROM events WHERE " + " AND ".join(where)
     rows = db.execute(sql + " ORDER BY " + order + " LIMIT 200 OFFSET :offset", args)
