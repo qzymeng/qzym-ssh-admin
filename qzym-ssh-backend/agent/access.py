@@ -727,11 +727,25 @@ def grant_id_options():
     raise ValueError("无可用的临时账号 UID 或 GID")
 
 
-def available(name):
+def retained_names():
+    # "names" is an append-only migration history, including completed purges.
+    registry = removed_ids()
+    return set(registry.get("kept", {})) | {
+        item["username"] for item in registry.get("archives", {}).values()
+    }
+
+
+def available(name, retained=None):
     import pwd, grp
 
-    if name in ("root", USER, "nobody", "sudo", "docker") or os.path.lexists(
-        CRON_ROOT / name
+    if retained is None:
+        retained = retained_names()
+    if (
+        name in retained
+        or name in ("root", USER, "nobody", "sudo", "docker")
+        or any(
+            os.path.lexists(base / name) for base in (HOME_ROOT, MAIL_ROOT, CRON_ROOT)
+        )
     ):
         return False
     for lookup in (pwd.getpwnam, grp.getgrnam):
@@ -740,31 +754,12 @@ def available(name):
             return False
         except KeyError:
             pass
-    info = removed_ids().get("kept", {}).get(name)
-    if info and info["deleted"]:
-        try:
-            check_absent(name, info["uid"])
-            protected_home(name, info["uid"], info["home"], True)
-            mail = MAIL_ROOT / name
-            if os.path.lexists(mail) and (
-                mail.is_symlink()
-                or not mail.is_file()
-                or mail.stat().st_uid != info["uid"]
-                or mail.stat().st_dev != HOME_ROOT.stat().st_dev
-            ):
-                return False
-            return True
-        except (ValueError, OSError):
-            return False
-    return (
-        not info
-        and not os.path.lexists(HOME_ROOT / name)
-        and not os.path.lexists(MAIL_ROOT / name)
-    )
+    return True
 
 
 def names_for(state, requested):
     reserved = {item["username"] for item in state["items"]}
+    retained = retained_names()
     for name in requested:
         if not isinstance(name, str) or (
             name and not re.fullmatch("[a-z][a-z0-9_-]{0,30}", name)
@@ -773,8 +768,17 @@ def names_for(state, requested):
                 "用户名需以小写字母开头，只能含小写字母、数字、下划线和短横线，最长 31 位"
             )
         if name:
-            if name in reserved or not available(name):
-                raise ValueError("用户名、同名组或主目录已存在，或名称已保留：" + name)
+            if name in reserved:
+                raise ValueError("用户名重复或正在使用：" + name)
+            if name in retained:
+                raise ValueError(
+                    f"{name} 已回收或移除，不能同名新建。请在「账号来源」中单独重新授权，"
+                    "如无可选记录请联系管理员。只有彻底清理后才能新建。"
+                )
+            if not available(name, retained):
+                raise ValueError(
+                    "用户名、同名组或关联文件已存在，或名称受保护：" + name
+                )
             reserved.add(name)
     names = []
     state["next"] = 1
@@ -783,7 +787,7 @@ def names_for(state, requested):
             while True:
                 name = f"ai-{state['next']:03d}"
                 state["next"] += 1
-                if name not in reserved and available(name):
+                if name not in reserved and available(name, retained):
                     break
         names.append(name)
     return names
@@ -904,7 +908,6 @@ def set_expiry(name, until):
 def provision(name):
     if not available(name):
         raise ValueError("账号已存在，请更换用户名")
-    park_previous(name)
     # Start expired and locked, using a private group and a fresh home.
     run(
         "useradd",

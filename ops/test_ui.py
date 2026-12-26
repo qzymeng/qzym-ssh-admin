@@ -118,6 +118,10 @@ def route(r):
             json=[
                 dict(username="former", uid=uid, archived=True) for uid in (1004, 1014)
             ]
+            + [
+                dict(username="retired", uid=1005, archived=False),
+                dict(username="removed", uid=1006, archived=True),
+            ]
         )
         return
     if name == "purgeAccount":
@@ -132,11 +136,20 @@ def route(r):
         return
     if name == "on":
         if "reuse" in r.request.post_data_json:
-            assert r.request.post_data_json["reuse"] == dict(
-                username="former", uid=1004, archived=True
-            )
+            payload = r.request.post_data_json
+            assert "usernames" not in payload
+            assert payload["reuse"] in [
+                dict(username="former", uid=1004, archived=True),
+                dict(username="removed", uid=1006, archived=True),
+            ]
             r.fulfill(
-                json=dict(credentials=[dict(username="former", password="mock-three")])
+                json=dict(
+                    credentials=[
+                        dict(
+                            username=payload["reuse"]["username"], password="mock-three"
+                        )
+                    ]
+                )
             )
             return
         assert r.request.post_data_json["usernames"] == ["dev-team", ""]
@@ -392,6 +405,15 @@ with (
                     ".el-dialog:visible .el-input-number__increase"
                 ).last.click(timeout=4000)
                 page.get_by_label("用户名 1", exact=True).fill("dev-team", timeout=4000)
+                second = page.get_by_label("用户名 2", exact=True)
+                second.fill("removed")
+                page.get_by_text("查看冲突", exact=True).click(timeout=4000)
+                page.get_by_text("本批未创建任何账号", exact=False).wait_for(
+                    timeout=4000
+                )
+                page.get_by_role("button", name="返回修改").click(timeout=4000)
+                assert second.input_value() == "removed"
+                second.fill("")
                 page.wait_for_timeout(350)
                 page.screenshot(path=f".play/grants-{width}.png")
                 page.get_by_text("创建 2 个账号", exact=True).click(timeout=4000)
@@ -402,6 +424,36 @@ with (
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(450)
                 page.get_by_text("新建授权", exact=True).click(timeout=4000)
+                field = page.get_by_label("用户名 1", exact=True)
+                field.fill("retired")
+                page.get_by_role("button", name="重新授权", exact=True).click(
+                    timeout=4000
+                )
+                page.get_by_text("retired（UID 1005）已回收", exact=False).wait_for(
+                    timeout=4000
+                )
+                page.locator(".el-message-box").get_by_role(
+                    "button", name="取消"
+                ).click(timeout=4000)
+                assert field.input_value() == "retired"
+                field.fill("removed")
+                page.get_by_role("button", name="重新授权", exact=True).click(
+                    timeout=4000
+                )
+                page.get_by_text("removed（UID 1006）已移除", exact=False).wait_for(
+                    timeout=4000
+                )
+                page.get_by_role("button", name="确认重新授权").click(timeout=4000)
+                page.get_by_text("ssh removed@qzym.top", exact=True).wait_for(
+                    timeout=4000
+                )
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(450)
+                page.get_by_text("新建授权", exact=True).click(timeout=4000)
+                field.fill("former")
+                page.get_by_text("查看冲突", exact=True).click(timeout=4000)
+                page.get_by_text("存在多条同名记录", exact=False).wait_for(timeout=4000)
+                page.get_by_role("button", name="返回修改").click(timeout=4000)
                 page.locator(".el-dialog:visible .el-select").first.click()
                 page.get_by_role(
                     "option", name="former · UID 1014", exact=False

@@ -40,7 +40,20 @@ const details = ref<any>(),
   credentials = ref<{ username: string; password: string }[]>([]);
 type Choice = { username: string; uid: number; archived: boolean };
 const options = ref<Choice[]>([]),
-  reuse = ref<Choice>();
+  reuse = ref<Choice>(),
+  loadingOptions = ref(false);
+async function loadChoices() {
+  if (!can("reuseAccount")) return;
+  loadingOptions.value = true;
+  try {
+    options.value = await api("reusable");
+  } catch (e: any) {
+    options.value = [];
+    ElMessage.error(e.message);
+  } finally {
+    loadingOptions.value = false;
+  }
+}
 async function open() {
   options.value = [];
   reuse.value = undefined;
@@ -50,12 +63,7 @@ async function open() {
   note.value = "";
   admin.value = !can("on");
   creating.value = true;
-  if (can("reuseAccount"))
-    try {
-      options.value = await api("reusable");
-    } catch (e: any) {
-      ElMessage.error(e.message);
-    }
+  await loadChoices();
 }
 const inputs = computed(() =>
   Array.from(
@@ -75,6 +83,16 @@ const invalid = computed(() => {
     return "用户名重复或正在使用";
   return "";
 });
+const matches = computed(() =>
+  reuse.value || !can("reuseAccount")
+    ? []
+    : options.value.filter((item) => inputs.value.includes(item.username)),
+);
+const singleMatch = computed(() =>
+  inputs.value.length === 1 && matches.value.length === 1
+    ? matches.value[0]
+    : undefined,
+);
 async function copy(password: string) {
   try {
     await navigator.clipboard.writeText(password);
@@ -84,25 +102,39 @@ async function copy(password: string) {
   }
 }
 async function run(op: string, row?: Grant) {
-  if (busy.value) return;
+  if (busy.value || (!row && (loadingOptions.value || invalid.value))) return;
   busy.value = true;
+  const choice = row ? undefined : reuse.value || singleMatch.value;
   try {
     if (op === "inspect" && row) {
       details.value = await api("inspect?id=" + encodeURIComponent(row.id));
       return;
     }
+    if (!row && !choice && matches.value.length) {
+      const conflicts = [
+        ...new Set(matches.value.map((item) => item.username)),
+      ];
+      await ElMessageBox.alert(
+        conflicts.join("、") +
+          " 已保留，不能同名新建。" +
+          (inputs.value.length > 1
+            ? "本批未创建任何账号。请更换或清空这些用户名，再单独重新授权。"
+            : "存在多条同名记录，请在「账号来源」中按 UID 选择原账号重新授权。"),
+        "请单独重新授权",
+        { type: "warning", confirmButtonText: "返回修改" },
+      );
+      return;
+    }
     const payload: any = row
       ? { id: row.id }
       : {
-          ...(reuse.value
-            ? { reuse: reuse.value }
-            : { usernames: inputs.value }),
+          ...(choice ? { reuse: choice } : { usernames: inputs.value }),
           minutes: minutes.value,
           note: note.value,
         };
-    if (!row && reuse.value)
+    if (choice)
       await ElMessageBox.confirm(
-        `将保留 ${reuse.value.username}（UID ${reuse.value.uid}）的原有文件并重置密码。旧配置可能仍然生效，只能交给原使用者。`,
+        `${choice.username}（UID ${choice.uid}）${choice.archived ? "已移除，数据仍保留" : "已回收"}，不能同名新建。是否重新授权原账号？将沿用原 UID 和家目录并重置密码，仅限原使用者。`,
         "重新授权",
         {
           type: "warning",
@@ -124,9 +156,10 @@ async function run(op: string, row?: Grant) {
       payload.minutes = Number(value);
     } else if (op === "on-admin") {
       await ElMessageBox.prompt(
-        "将创建 " +
-          inputs.value.length +
-          " 个拥有 sudo 权限的账号。输入 sudo 确认。",
+        (choice
+          ? "将为 " + choice.username + " 重新授予 sudo 权限。"
+          : "将创建 " + inputs.value.length + " 个拥有 sudo 权限的账号。") +
+          "输入 sudo 确认。",
         "授予管理员权限",
         { inputValidator: (v) => v === "sudo" || "请输入 sudo" },
       );
@@ -151,8 +184,15 @@ async function run(op: string, row?: Grant) {
     emit("refresh");
   } catch (e: any) {
     if (e.message) {
-      ElMessage.error(e.message);
       emit("refresh");
+      if (!row && !choice && inputs.value.some(Boolean)) {
+        // The host may have changed since the dialog opened.
+        await loadChoices();
+        await ElMessageBox.alert(e.message, "新建授权未完成", {
+          type: "warning",
+          confirmButtonText: "返回修改",
+        }).catch(() => {});
+      } else ElMessage.error(e.message);
     }
   } finally {
     busy.value = false;
@@ -184,9 +224,7 @@ function active(row: Grant) {
         >新建授权</el-button
       >
     </div>
-    <p>
-      每个账号独立计时，到期自动停用。回收后保留家目录，可选择原账号重新授权。
-    </p>
+    <p>到期自动回收。回收和移除后可重新授权，彻底清理后才释放用户名。</p>
     <el-input
       v-if="rows.length"
       :prefix-icon="Search"
@@ -272,6 +310,7 @@ function active(row: Grant) {
       <el-form-item v-if="can('reuseAccount')" label="账号来源">
         <el-select
           v-model="reuse"
+          :loading="loadingOptions"
           clearable
           filterable
           value-key="uid"
@@ -340,9 +379,11 @@ function active(row: Grant) {
         >沿用原 UID 和家目录，仅限原使用者。清空选择可新建账号。</small
       ><small v-else :class="{ invalid }">{{
         invalid ||
-        "优先补空号，当前首选 " +
-          account.next +
-          "。同名新建会分配新 UID 和新家目录，旧数据单独保留。"
+        (matches.length
+          ? "用户名已保留，可单独重新授权。彻底清理后才能同名新建。"
+          : "从 ai-001 起按序分配，当前首个空号为 " +
+            account.next +
+            "。回收和移除仍占号。")
       }}</small>
       <el-form-item label="授权用途" style="margin-top: 16px"
         ><el-input
@@ -362,10 +403,14 @@ function active(row: Grant) {
       <el-button
         type="primary"
         :loading="busy"
-        :disabled="!!invalid || !minutes || !count"
+        :disabled="loadingOptions || !!invalid || !minutes || !count"
         @click="run(admin ? 'on-admin' : 'on')"
         >{{
-          reuse ? "重新授权" : "创建 " + inputs.length + " 个账号"
+          reuse || singleMatch
+            ? "重新授权"
+            : matches.length
+              ? "查看冲突"
+              : "创建 " + inputs.length + " 个账号"
         }}</el-button
       >
     </template></el-dialog

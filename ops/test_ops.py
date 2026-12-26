@@ -234,8 +234,10 @@ class Agent(unittest.TestCase):
         for key, impl in [
             (
                 "available",
-                lambda name: (
-                    name not in users and name not in ["root", "ai-002", "existing"]
+                lambda name, retained=None: (
+                    name not in (retained or set())
+                    and name not in users
+                    and name not in ["root", "ai-002", "existing"]
                 ),
             ),
             ("account", account),
@@ -514,7 +516,7 @@ class Agent(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "公钥"):
                     access.manage("on", args)
 
-    def test_lowest_free_number_and_manual_reuse(self):
+    def test_number_released_only_after_purge(self):
         import pwd, grp
         from types import SimpleNamespace
 
@@ -524,6 +526,7 @@ class Agent(unittest.TestCase):
             raise KeyError(name)
 
         state = dict(next=109, items=[dict(username="ai-002")])
+        access.save(state)
         access.write(
             self.root / "removed.json", dict(names=["ai-003"], uids=[1003], gids=[1003])
         )
@@ -533,7 +536,36 @@ class Agent(unittest.TestCase):
             patch.object(access, "HOME_ROOT", self.root),
             patch.object(access, "MAIL_ROOT", self.root / "mail"),
             patch.object(access, "CRON_ROOT", self.root / "cron"),
+            patch.object(access, "account_list", return_value=[]),
+            patch.object(access, "check_absent"),
+            patch.object(access, "idle"),
+            patch.object(access, "run", side_effect=AssertionError("no host commands")),
         ):
+            name = "ai-003"
+            for deleted in [False, True]:
+                access.remember(name, 1003, str(self.root / name), deleted)
+                self.assertEqual(access.status()["next"], "ai-005")
+                self.assertEqual(
+                    access.names_for(state, ["", ""]), ["ai-005", "ai-006"]
+                )
+                self.assertFalse(access.available(name))
+                with self.assertRaises(ValueError):
+                    access.provision(name)
+                for names in [[name], ["", "new-user", name]]:
+                    with self.assertRaisesRegex(ValueError, "重新授权"):
+                        access.manage(
+                            "on",
+                            dict(usernames=names, allowBatch=True, allowCustom=True),
+                        )
+                self.assertEqual(access.read_state()["items"], state["items"])
+            data = dict(username=name, uid=1003, archived=True, confirm=name)
+            with patch.object(access, "idle", side_effect=ValueError("busy")):
+                with self.assertRaisesRegex(ValueError, "busy"):
+                    access.purge_account(data)
+            self.assertEqual(access.status()["next"], "ai-005")
+            access.purge_account(data)
+            self.assertEqual(access.status()["next"], "ai-003")
+            self.assertIn(1003, access.removed_ids()["uids"])
             self.assertEqual(access.names_for(state, ["", ""]), ["ai-003", "ai-005"])
             self.assertEqual(
                 access.names_for(state, ["", "ai-003", ""]),
@@ -584,7 +616,7 @@ class Agent(unittest.TestCase):
             patch.object(pwd, "getpwuid", side_effect=KeyError),
             patch.object(grp, "getgrnam", side_effect=KeyError),
         ):
-            self.assertTrue(access.available(name))
+            self.assertFalse(access.available(name))
             with patch.object(
                 access, "write", side_effect=OSError("simulated full disk")
             ):
@@ -593,6 +625,9 @@ class Agent(unittest.TestCase):
             self.assertEqual((home / "old").read_text(), "kept")
             access.park_previous(name)
             self.assertFalse(home.exists())
+            self.assertFalse(access.available(name))
+            with self.assertRaisesRegex(ValueError, "重新授权"):
+                access.names_for({"items": []}, [name])
             archive = access.archive_dir(name, 1003)
             self.assertEqual((archive / "home/old").read_text(), "kept")
             self.assertEqual(archive.stat().st_mode & 0o777, 0o700)
@@ -621,6 +656,7 @@ class Agent(unittest.TestCase):
                     self.assertEqual(agent.policy(db)["overrides"], {name: True})
             self.assertEqual((home / "new").read_text(), "new")
             self.assertEqual([c["uid"] for c in access.reusable(True)], [1005])
+            self.assertFalse(access.available(name))
 
     def test_parallel_grants(self):
         from concurrent.futures import ThreadPoolExecutor
