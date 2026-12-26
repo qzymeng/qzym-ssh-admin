@@ -101,17 +101,23 @@ export function accounts(db, admins) {
   const assign = db.prepare(
     "INSERT INTO members(id,role) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET role=excluded.role",
   );
-  if (!db.prepare("SELECT 1 FROM members LIMIT 1").get()) {
-    if (!admins.size || [...admins].some((id) => !idPattern.test(id)))
-      throw Error("请先配置有效的初始管理员 ID");
+  function transaction(change) {
     db.exec("BEGIN IMMEDIATE");
     try {
-      for (const id of admins) assign.run(id, "admin");
+      const result = change();
       db.exec("COMMIT");
+      return result;
     } catch (e) {
       db.exec("ROLLBACK");
       throw e;
     }
+  }
+  if (!db.prepare("SELECT 1 FROM members LIMIT 1").get()) {
+    if (!admins.size || [...admins].some((id) => !idPattern.test(id)))
+      throw Error("请先配置有效的初始管理员 ID");
+    transaction(() => {
+      for (const id of admins) assign.run(id, "admin");
+    });
   }
   function current(id) {
     if (!id) return;
@@ -130,17 +136,11 @@ export function accounts(db, admins) {
         .map((r) => ({ ...r, assignable: canAssign(rights, r.permissions) }));
     },
     saveRole(actor, body, log) {
-      db.exec("BEGIN IMMEDIATE");
-      try {
+      return transaction(() => {
         if (!current(actor)?.permissions.includes("manage"))
           throw Error("没有权限管理角色");
-        const id = roles.save(actor, body, log);
-        db.exec("COMMIT");
-        return id;
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
+        return roles.save(actor, body, log);
+      });
     },
     list: () =>
       db.prepare("SELECT * FROM members ORDER BY lastLogin DESC,id").all(),
@@ -167,8 +167,7 @@ export function accounts(db, admins) {
       )
         throw Error("用户 ID 或角色无效");
       if (actor === id) throw Error("不能更改自己的管理员权限");
-      db.exec("BEGIN IMMEDIATE");
-      try {
+      transaction(() => {
         const previous = lookup.get(id)?.role || "disabled";
         const choices = roles.list();
         const next = choices.find((r) => r.id === role);
@@ -185,11 +184,7 @@ export function accounts(db, admins) {
           "DELETE FROM sessions WHERE json_extract(body,'$.user')=?",
         ).run(id);
         log.run(actor, "role", JSON.stringify({ id, previous, role }), "成功");
-        db.exec("COMMIT");
-      } catch (e) {
-        db.exec("ROLLBACK");
-        throw e;
-      }
+      });
     },
   };
 }

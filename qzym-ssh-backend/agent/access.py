@@ -451,11 +451,13 @@ def idle(name, uid):
         raise ValueError("账号仍有进程或无法确认状态，请先在主机核实")
 
 
-def inventory():
+def inventory(registry=None):
     rows = [dict(row) for row in account_list()]
     active = {item["username"] for item in read_state()["items"]}
     known = {r["username"]: r for r in rows}
-    registry = removed_ids()
+    occupied = {r["uid"] for r in rows}
+    if registry is None:
+        registry = removed_ids()
     entries = list(registry.get("kept", {}).items())
     entries.extend(
         (item["username"], item) for item in registry.get("archives", {}).values()
@@ -468,7 +470,8 @@ def inventory():
                 archive_dir(name, uid) / "home"
             ):
                 continue
-            conflict = any(r["uid"] == uid for r in rows)
+            conflict = uid in occupied
+            occupied.add(uid)
             rows.append(
                 dict(
                     username=name,
@@ -499,8 +502,9 @@ def reusable(allow_admin):
     registry = removed_ids()
     kept = registry.get("kept", {})
     result = []
-    occupied = {r["username"] for r in account_list()}
-    for row in inventory():
+    rows = inventory(registry)
+    occupied = {r["username"] for r in rows if not r.get("archived")}
+    for row in rows:
         name = row["username"]
         info = registry.get("archives", {}).get(str(row["uid"])) or kept.get(name)
         if (

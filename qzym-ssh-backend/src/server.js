@@ -65,6 +65,19 @@ export function build(env, call = agent, path = "/data/main.db") {
   const log = db.prepare(
     "INSERT INTO operations(ts,actor,action,detail,result) VALUES(unixepoch(),?,?,?,?)",
   );
+  const updateResult = db.prepare("UPDATE operations SET result=? WHERE id=?");
+  async function audited(actor, action, detail, execute) {
+    const { lastInsertRowid: id } = log.run(actor, action, JSON.stringify(detail), "待核实");
+    try {
+      const data = await execute(id);
+      updateResult.run("成功", id);
+      io.emit("changed");
+      return data;
+    } catch (e) {
+      updateResult.run("失败或未确认", id);
+      throw e;
+    }
+  }
   class Store extends session.Store {
     get(id, cb) {
       const entry = db
@@ -231,15 +244,18 @@ export function build(env, call = agent, path = "/data/main.db") {
   app.get("/api/roles", permit("members"), (req, res) =>
     res.json({ catalog, roles: members.roles(req.session.user) }),
   );
-  app.post("/api/roles", permit("manage"), (req, res) => {
-    const id = members.saveRole(req.session.user, req.body, log);
-    res.json({ id, roles: members.roles(req.session.user) });
+  function revokeSockets(matches) {
     for (const s of io.sockets.sockets.values()) {
-      if (members.current(s.request.session.user)?.role === id) {
+      if (matches(s.request.session.user)) {
         s.emit("revoked");
         s.disconnect(true);
       }
     }
+  }
+  app.post("/api/roles", permit("manage"), (req, res) => {
+    const id = members.saveRole(req.session.user, req.body, log);
+    res.json({ id, roles: members.roles(req.session.user) });
+    revokeSockets((user) => members.current(user)?.role === id);
   });
   app.get("/api/directory", permit("members"), async (req, res) => {
     const page = Number(req.query.page || 1);
@@ -256,11 +272,7 @@ export function build(env, call = agent, path = "/data/main.db") {
       log,
       req.body.revision,
     );
-    for (const s of io.sockets.sockets.values())
-      if (s.request.session.user === req.body.id) {
-        s.emit("revoked");
-        s.disconnect(true);
-      }
+    revokeSockets((user) => user === req.body.id);
     res.json({ ok: true });
   });
   app.post("/api/export", permit("export"), (req, res) =>
@@ -347,32 +359,9 @@ export function build(env, call = agent, path = "/data/main.db") {
         return res
           .status(403)
           .json({ error: "不能移除 root 或受保护的系统账号" });
-      const { lastInsertRowid } = log.run(
-        req.session.user,
-        action,
-        JSON.stringify({ username, uid }),
-        "待核实",
-      );
-      try {
-        const result = await call(action, {
-          username,
-          uid,
-          confirm,
-          ...(purge ? { archived: req.body.archived } : {}),
-        });
-        db.prepare("UPDATE operations SET result=? WHERE id=?").run(
-          "成功",
-          lastInsertRowid,
-        );
-        io.emit("changed");
-        res.json(result);
-      } catch (e) {
-        db.prepare("UPDATE operations SET result=? WHERE id=?").run(
-          "失败或未确认",
-          lastInsertRowid,
-        );
-        throw e;
-      }
+      const target = { username, uid };
+      const payload = { ...target, confirm, ...(purge ? { archived: req.body.archived } : {}) };
+      res.json(await audited(req.session.user, action, target, () => call(action, payload)));
     });
   const grantId = /^[a-f0-9]{32}$/;
   app.get("/api/inspect", permit("access"), async (req, res) => {
@@ -480,28 +469,13 @@ export function build(env, call = agent, path = "/data/main.db") {
           throw Error("时长必须为 1 至 10080 分钟");
       }
       const { key, minutes, note, days, mb, reserve, record } = payload;
-      const { lastInsertRowid } = log.run(
-        req.session.user,
-        op,
-        JSON.stringify({
-          key,
-          minutes,
-          note,
-          days,
-          mb,
-          reserve,
-          record,
-          overrides: payload.overrides,
-          id: grant ? payload.id : undefined,
-          usernames: create ? payload.usernames : undefined,
-        }),
-        "待核实",
-      );
-      const mark = (result) =>
-        db
-          .prepare("UPDATE operations SET result=? WHERE id=?")
-          .run(result, lastInsertRowid);
-      try {
+      const detail = {
+        key, minutes, note, days, mb, reserve, record,
+        overrides: payload.overrides,
+        id: grant ? payload.id : undefined,
+        usernames: create ? payload.usernames : undefined,
+      };
+      const result = await audited(req.session.user, op, detail, async (id) => {
         // A single-account Agent must never interpret an ID-targeted action.
         const data =
           op === "check"
@@ -518,26 +492,15 @@ export function build(env, call = agent, path = "/data/main.db") {
                 mode,
               })),
             }),
-            lastInsertRowid,
+            id,
           );
         }
-        mark("成功");
-        io.emit("changed");
-        if (
-          grant &&
-          (!can(req.session, op) ||
-            !db
-              .prepare(
-                "SELECT 1 FROM sessions WHERE id=? AND expires>unixepoch()",
-              )
-              .get(req.sessionID))
-        )
-          return res.sendStatus(403);
-        res.json(data);
-      } catch (e) {
-        mark("失败或未确认");
-        throw e;
-      }
+        return data;
+      });
+      if (grant && (!can(req.session, op) ||
+          !db.prepare("SELECT 1 FROM sessions WHERE id=? AND expires>unixepoch()").get(req.sessionID)))
+        return res.sendStatus(403);
+      res.json(result);
     });
   }
   app.use((err, req, res, next) => {

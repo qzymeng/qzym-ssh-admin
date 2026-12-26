@@ -3,6 +3,7 @@
 from playwright.sync_api import sync_playwright
 import time
 import json
+import re
 import subprocess
 from urllib.parse import urlparse, parse_qs
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -234,8 +235,16 @@ def route(r):
             "nickname": r.request.post_data_json if name == "nickname" else {},
             "logout": {"ok": True},
             "overview": host,
-            "operations": [],
-            "history": [],
+            "operations": [
+                dict(
+                    ts=now,
+                    actor="tester",
+                    action="export",
+                    detail="job-7",
+                    result="成功",
+                )
+            ],
+            "history": [dict(ts=now, user="tester", type="failed", detail="event-8")],
             "frames": [
                 dict(
                     id=1,
@@ -260,7 +269,10 @@ with (
 ):
     Thread(target=srv.serve_forever, daemon=True).start()
     browser = p.chromium.launch(
-        channel="chrome", headless=True, ignore_default_args=["--hide-scrollbars"]
+        channel="chrome",
+        headless=True,
+        ignore_default_args=["--hide-scrollbars"],
+        args=["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
     )
     for width in (1366, 390):
         page = browser.new_page(viewport={"width": width, "height": 880})
@@ -288,11 +300,13 @@ with (
 
             page.set_viewport_size({"width": width, "height": 1400})
             tall = layout()
-            page.set_viewport_size({"width": width, "height": 620})
-            short = layout()
             assert tall["overflow"] == [False, False], tall
-            assert short["overflow"] == [True, True], short
-            assert tall["widths"] == short["widths"], (tall, short)
+            for height in (480, 560, 620, 800, 1000, 1200):
+                page.set_viewport_size({"width": width, "height": height})
+                short = layout()
+                if height <= 620:
+                    assert short["overflow"] == [True, True], short
+                assert tall["widths"] == short["widths"], (height, tall, short)
             page.set_viewport_size({"width": width, "height": 880})
         page.locator(".controls .el-select").first.click()
         page.get_by_role("option", name="近 7 天", exact=True).click(timeout=4000)
@@ -347,6 +361,15 @@ with (
                 page.get_by_text("权限已更新", exact=True).wait_for(timeout=4000)
             else:
                 page.locator("h1").filter(has_text=label).wait_for(timeout=3000)
+            if label in ("操作日志", "审计记录"):
+                expected = (
+                    ["tester", "导出录像", "job-7", "成功"]
+                    if label == "操作日志"
+                    else ["登录失败", "tester", "event-8"]
+                )
+                row = page.locator(".el-table__body tr").first
+                row.get_by_text("tester", exact=True).wait_for(timeout=4000)
+                assert row.locator("td").all_inner_texts()[1:] == expected
             if label == "主机账号":
                 listings = page.locator(".directory .entry")
                 page.get_by_text("根账号受保护", exact=True).wait_for(timeout=4000)
@@ -550,9 +573,7 @@ with (
             assert page.evaluate("document.documentElement.scrollWidth") <= width, label
         if width < 780:
             page.locator(".mobile").click()
-        page.route(
-            "https://**/auth/logout", lambda route: route.fulfill(body="mock logout")
-        )
+        page.route(re.compile(r"^https://"), lambda r: r.fulfill(body="mock logout"))
         page.locator("footer").get_by_text("退出登录").click()
         if width == 1366:
             page.get_by_text("统一退出", exact=True).click()
@@ -562,6 +583,34 @@ with (
             page.wait_for_url("**/?auth=logout", timeout=5000)
         assert not errors, errors
         print("UI OK", width)
+        page.close()
+    # 64c99a2: the choice determines the destination independently of screen size.
+    for width, choice in [
+        (390, "统一退出"),
+        (1366, "仅退出本站"),
+        (1024, "统一退出"),
+        (640, "仅退出本站"),
+    ]:
+        page = browser.new_page(viewport={"width": width, "height": 800})
+        page.route("**/api/**", route)
+        page.route(re.compile(r"^https://"), lambda r: r.fulfill(body="mock logout"))
+        home = f"http://127.0.0.1:{srv.server_port}/"
+        page.goto(home + "?auth=expired")
+        page.locator("footer").wait_for(state="attached", timeout=6000)
+        if page.locator(".mobile").is_visible():
+            page.locator(".mobile").click()
+        page.locator("footer").get_by_text("退出登录").click()
+        with page.expect_response("**/api/logout") as response:
+            page.get_by_text(choice, exact=True).click()
+        assert response.value.request.method == "POST" and response.value.ok
+        page.wait_for_url(
+            "https://zhou.qzym.top/auth/logout"
+            if choice == "统一退出"
+            else home + "?auth=logout",
+            timeout=5000,
+        )
+        if choice == "统一退出":
+            assert page.locator("body").inner_text() == "mock logout"
         page.close()
     restricted = browser.new_page()
     restricted.route("**/api/**", route)

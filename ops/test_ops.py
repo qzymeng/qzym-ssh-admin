@@ -106,6 +106,72 @@ class Agent(unittest.TestCase):
         agent.dispatch("clean", {})
         self.assertEqual(agent.dispatch("history", {}), [])
 
+    def test_history_pages(self):
+        from itertools import product
+
+        with agent.connect() as db:
+            db.executemany(
+                "INSERT INTO events(ts,type,user,detail) VALUES (?,?,?,?)",
+                (
+                    (
+                        i * 37 % 120,
+                        "exec" if i % 3 else "file",
+                        f"ab{i % 7}",
+                        "中" if i % 2 else None,
+                    )
+                    for i in range(12000)
+                ),
+            )
+        with patch.object(agent, "connect", return_value=db):
+            for kind, query, offset in product(
+                ("", "file", "absent"), ("", "中", "_b%", "AB3"), (-1, 200)
+            ):
+                with self.subTest(kind=kind, query=query, offset=offset):
+                    # Original query, including LIKE wildcards and timestamp ties.
+                    expected = db.execute(
+                        """SELECT id,ts,type,user,detail FROM events WHERE
+                        (?='' OR type=?) AND (user LIKE ? OR detail LIKE ?) AND ts>=10 AND ts<=100
+                        ORDER BY ts DESC,id DESC LIMIT 200 OFFSET ?""",
+                        (kind, kind, f"%{query}%", f"%{query}%", max(0, offset)),
+                    )
+                    self.assertEqual(
+                        agent.dispatch(
+                            "history",
+                            dict(type=kind, q=query, offset=offset, start=10, end=100),
+                        ),
+                        list(map(dict, expected)),
+                    )
+            # Bound work, not wall time. A full scan of 12000 rows exceeds this budget.
+            for kind in ("", "file", "absent"):
+                with self.subTest(first_page=kind):
+                    ticks = []
+                    db.set_progress_handler(lambda: ticks.append(1), 1000)
+                    try:
+                        agent.dispatch("history", dict(type=kind))
+                    finally:
+                        db.set_progress_handler(None, 0)
+                    self.assertLess(len(ticks), 20)
+
+    def test_bucket_contains_each_event_even_before_local_epoch(self):
+        from collections import Counter
+        from itertools import product
+
+        stamps = [0, 1, 59, 60, 61, 86399, 86400]
+        with agent.connect() as db:
+            for ts in stamps:
+                agent.event(db, ts, "success", "demo", "")
+        for step, offset in product(
+            (60, 900, 86400, 604800), (-86400, -3600, -1, 0, 19800)
+        ):
+            with self.subTest(step=step, offset=offset):
+                rows = agent.dispatch(
+                    "trends", dict(start=0, end=86401, step=step, offset=offset)
+                )
+                counts = Counter((ts + offset) // step * step - offset for ts in stamps)
+                self.assertEqual(
+                    [(r["bucket"], r["count"]) for r in rows], sorted(counts.items())
+                )
+
     def test_policy(self):
         with self.assertRaises(ValueError):
             agent.dispatch("policy", dict(agent.DEFAULT, days=-1))
@@ -515,6 +581,88 @@ class Agent(unittest.TestCase):
                 (self.root / ".ssh" / "authorized_keys").touch()
                 with self.assertRaisesRegex(ValueError, "公钥"):
                     access.manage("on", args)
+
+    def test_smallest_free_names_across_retention_states(self):
+        """bec834e, 17c8748: all distributions of four names, including mixed batches."""
+        import pwd, grp
+        from itertools import product
+
+        names = [f"ai-{n:03d}" for n in range(1, 9)]
+        with (
+            patch.object(access, "HOME_ROOT", self.root),
+            patch.object(access, "MAIL_ROOT", self.root),
+            patch.object(access, "CRON_ROOT", self.root),
+            patch.object(pwd, "getpwnam", side_effect=KeyError),
+            patch.object(grp, "getgrnam", side_effect=KeyError),
+        ):
+            for states in product(
+                ("free", "active", "retired", "removed", "archive"), repeat=4
+            ):
+                buckets = {
+                    s: [n for n, k in zip(names, states) if k == s] for s in set(states)
+                }
+                state = dict(
+                    next=777,
+                    items=[dict(username=n) for n in buckets.get("active", [])],
+                )
+                kept = {
+                    n: dict(deleted=k == "removed")
+                    for n, k in zip(names, states)
+                    if k in ("retired", "removed")
+                }
+                archives = {
+                    str(i + 1001): dict(username=n)
+                    for i, n in enumerate(buckets.get("archive", []))
+                }
+                free = buckets.get("free", []) + names[4:]
+                with (
+                    self.subTest(states=states),
+                    patch.object(
+                        access,
+                        "removed_ids",
+                        return_value=dict(names=names, kept=kept, archives=archives),
+                    ),
+                ):
+                    self.assertEqual(
+                        access.names_for(state, ["", free[0], ""]),
+                        [free[1], free[0], free[2]],
+                    )
+                    for name in set(names) - set(free):
+                        with self.assertRaises(ValueError):
+                            access.names_for(state, ["", name])
+
+    def test_reusable_uses_one_inventory_and_checks_each_uid(self):
+        name = "ai-009"
+        archives = {
+            str(uid): dict(
+                username=name,
+                uid=uid,
+                admin=uid % 2 == 0,
+                deleted=True,
+                home=str(access.archive_dir(name, uid) / "home"),
+            )
+            for uid in range(1001, 1006)
+        }
+        for occupied in (None, 1001, 1004):
+            for admin in (False, True):
+                rows = (
+                    []
+                    if not occupied
+                    else [dict(username="busy", uid=occupied, reason="managed")]
+                )
+                with (
+                    self.subTest(occupied=occupied, admin=admin),
+                    patch.object(
+                        access, "removed_ids", return_value=dict(archives=archives)
+                    ),
+                    patch.object(access, "account_list", return_value=rows) as scan,
+                ):
+                    expected = {1001, 1003, 1005} | ({1002, 1004} if admin else set())
+                    self.assertEqual(
+                        {c["uid"] for c in access.reusable(admin)},
+                        expected - {occupied},
+                    )
+                    self.assertEqual(scan.call_count, 1)
 
     def test_number_released_only_after_purge(self):
         import pwd, grp

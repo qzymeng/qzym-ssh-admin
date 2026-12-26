@@ -37,6 +37,7 @@ def initialize():
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, ts INTEGER, type TEXT, user TEXT, detail TEXT, source TEXT UNIQUE);
         CREATE INDEX IF NOT EXISTS history ON events(type,ts);
+        CREATE INDEX IF NOT EXISTS event_time ON events(ts);
         CREATE TABLE IF NOT EXISTS frames (
           id INTEGER PRIMARY KEY, ts INTEGER, rec TEXT, user TEXT, sid TEXT, pid TEXT,
           pos INTEGER, output TEXT, source TEXT UNIQUE, timing TEXT);
@@ -312,15 +313,18 @@ def dispatch(op, d):
                 and end - start <= step * 1500
             ):
                 raise ValueError("时间范围或间隔无效，请选择更大的间隔")
+            # SQLite truncates division toward zero. Anchor at the first bucket
+            # so the numerator stays nonnegative even west of UTC near epoch.
+            first = start - (start + offset) % step
             return [
                 dict(row)
                 for row in db.execute(
                     """
-                SELECT (ts+?)/?*?-? AS bucket,type,count(*) AS count
+                SELECT (ts-?)/?*?+? AS bucket,type,count(*) AS count
                 FROM events WHERE type IN ('success','failed') AND ts>=? AND ts<?
                 GROUP BY bucket,type ORDER BY bucket
                 """,
-                    (offset, step, step, offset, start, end),
+                    (first, step, step, first, start, end),
                 )
             ]
         if op == "overview":
@@ -352,23 +356,23 @@ def dispatch(op, d):
                 ],
             )
         if op == "history":
-            return [
-                dict(r)
-                for r in db.execute(
-                    """SELECT id,ts,type,user,detail FROM events WHERE
-              (?='' OR type=?) AND (user LIKE ? OR detail LIKE ?) AND ts>=? AND ts<=?
-              ORDER BY ts DESC,id DESC LIMIT 200 OFFSET ?""",
-                    (
-                        d.get("type", ""),
-                        d.get("type", ""),
-                        "%" + d.get("q", "") + "%",
-                        "%" + d.get("q", "") + "%",
-                        int(d.get("start", 0)),
-                        int(d.get("end", 9999999999)),
-                        max(0, int(d.get("offset", 0))),
-                    ),
-                )
-            ]
+            # Both indexes end in (ts, rowid), so a reverse scan handles ties.
+            kind = d.get("type", "")
+            where = "" if kind == "" else "AND type=:kind"
+            rows = db.execute(
+                f"""SELECT id,ts,type,user,detail FROM events
+                WHERE ts BETWEEN :start AND :end {where}
+                AND (user LIKE :q OR detail LIKE :q)
+                ORDER BY ts DESC,id DESC LIMIT 200 OFFSET :offset""",
+                dict(
+                    kind=kind,
+                    q="%" + d.get("q", "") + "%",
+                    start=int(d.get("start", 0)),
+                    end=int(d.get("end", 9999999999)),
+                    offset=max(0, int(d.get("offset", 0))),
+                ),
+            )
+            return list(map(dict, rows))
         if op == "snapshot":
             row = db.execute(
                 """SELECT f.rec,f.user,f.sid,f.pid,i.ip,i.tty,min(f.ts) start,

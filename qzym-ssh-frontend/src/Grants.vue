@@ -198,8 +198,17 @@ async function run(op: string, row?: Grant) {
     busy.value = false;
   }
 }
-function allowed(row: Grant) {
-  return row.mode !== "on-admin" || can("on-admin");
+const grantActions = [
+  ["inspect", "详情"],
+  ["extend", "延期"],
+  ["reset", "重置密码"],
+  ["off", "回收"],
+] as const;
+function actionsFor(row: Grant) {
+  const allowed = row.mode !== "on-admin" || can("on-admin");
+  return grantActions.filter(([op]) =>
+    op === "inspect" || (allowed && can(op) && (op === "off" || active(row))),
+  );
 }
 function active(row: Grant) {
   return !row.state && row.until > props.now;
@@ -258,38 +267,13 @@ function active(row: Grant) {
         </div>
         <div class="actions">
           <el-button
+            v-for="([op, label]) in actionsFor(row)"
+            :key="op"
             link
-            type="primary"
+            :type="op === 'off' ? 'danger' : 'primary'"
             :disabled="busy"
-            @click="run('inspect', row)"
-            >详情</el-button
-          >
-          <template v-if="allowed(row)">
-            <el-button
-              v-if="can('extend') && active(row)"
-              link
-              type="primary"
-              :disabled="busy"
-              @click="run('extend', row)"
-              >延期</el-button
-            >
-            <el-button
-              v-if="can('reset') && active(row)"
-              link
-              type="primary"
-              :disabled="busy"
-              @click="run('reset', row)"
-              >重置密码</el-button
-            >
-            <el-button
-              v-if="can('off')"
-              link
-              type="danger"
-              :disabled="busy"
-              @click="run('off', row)"
-              >回收</el-button
-            >
-          </template>
+            @click="run(op, row)"
+          >{{ label }}</el-button>
         </div>
       </div>
       <p v-if="!visible.length" class="empty">

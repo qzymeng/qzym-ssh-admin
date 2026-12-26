@@ -149,6 +149,8 @@ bash deploy.sh status
 
 ## 本地开发与验证
 
+[性能基准、历史回归测试与隐含前提](VERIFICATION.md)记录了复跑方式、适用范围和反例。升级时 Agent 将为审计事件建立时间索引，请提前检查数据库容量和磁盘预留空间。
+
 - Node.js 24。在两个项目子目录分别执行 npm ci。前端用 npm run dev 或 npm run build。后端测试执行 npm test，启动需容器环境配置和宿主机 Agent。
 - Linux 根目录执行 python3 ops/test_ops.py 和 python3 ops/test_lifecycle.py。使用临时文件、SQLite 及 Unix Socket，模拟 Docker、主机安装和身份变更，不触碰生产环境。
 - 构建前端后，装有 Python Playwright 和 Chrome 的环境可执行 python ops/test_ui.py。浏览器使用模拟 API 和临时静态服务。

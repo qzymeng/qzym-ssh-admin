@@ -87,6 +87,53 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "容器名称冲突"):
                 m.preflight(True)
 
+    def test_image_permissions_under_checkout_masks(self):
+        """96a182f: replay only the image's chmod operations on a private copy."""
+        import re, subprocess
+        from itertools import product
+
+        recipe = (
+            Path(__file__).resolve().parents[1] / "qzym-ssh-backend/Dockerfile"
+        ).read_text()
+        # Only accept literal modes and known relative paths, never execute Dockerfile shell.
+        changes = re.findall(
+            r"^RUN chmod (-R )?([0-7a-zA-Z+]+) (package\*\.json|src)(?: &&|$)",
+            recipe.split("USER ")[0],
+            re.M,
+        )
+        for file_mode, dir_mode in product(
+            (0o600, 0o640, 0o644), (0o700, 0o750, 0o755)
+        ):
+            with (
+                self.subTest(file=file_mode, folder=dir_mode),
+                tempfile.TemporaryDirectory() as d,
+            ):
+                root = Path(d)
+                folders = [root / "src", root / "src/sub"]
+                files = [
+                    root / name
+                    for name in (
+                        "package.json",
+                        "package-lock.json",
+                        "src/sub/module.js",
+                    )
+                ]
+                for folder in folders:
+                    folder.mkdir()
+                    folder.chmod(dir_mode)
+                for path in files:
+                    path.touch()
+                    path.chmod(file_mode)
+                for recursive, mode, target in changes:
+                    args = ["-R"] if recursive else []
+                    subprocess.run(
+                        ["chmod", *args, mode, *root.glob(target)], check=True
+                    )
+                for path in files:
+                    self.assertTrue(path.stat().st_mode & 0o004, path)
+                for folder in folders:
+                    self.assertTrue(folder.stat().st_mode & 0o001, folder)
+
     def test_precheck_before_activation(self):
         m.atomic(m.ACTIVE, "abc123")
 

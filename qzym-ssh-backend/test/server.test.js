@@ -18,10 +18,12 @@ test("require HTTPS and private config", () => {
 });
 test("deny visitors, enforce origin, whitelist and expiry, omit passwords from operations", async (t) => {
   let calls = 0;
+  let unavailable = false;
   const { server, db, io } = build(
     env,
     async (op, data) => {
       calls++;
+      if (unavailable) throw Error("Agent offline");
       if (op === "snapshot") {
         if (data.rec === "missing") throw Error("录像已被清理");
         return {
@@ -37,6 +39,18 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
       }
       if (op === "export_frames") {
         assert.equal(data.until, 101);
+        const build = /^build-(\d+)-(finished|pending)$/.exec(data.rec);
+        if (build) {
+          const steps = Number(build[1]);
+          const suffix = build[2] === "finished" ? " FINISHED" : "";
+          return Array.from({ length: Math.min(100, 101 - data.after) }, (_, i) => {
+            const id = data.after + i + 1;
+            const output = id < 101 - steps ? "normal" :
+              id === 101 - steps ? "[+] Building 1.0s (2/2)" + suffix :
+              " => exporting step " + id + " 0.2s";
+            return { id, pos: id, output: output + "\n", timing: "" };
+          });
+        }
         if (data.rec === "multi") {
           const special = new Map([
             [1, "[+] Building 1.1s (13/13) FINISHED"],
@@ -215,6 +229,12 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
     removeHome: true,
   };
   const prior = calls;
+  for (const uid of [-1, 0, 1, 999, 27183, 60001, 65534]) {
+    for (const action of ["removeAccount", "purgeAccount"]) {
+      const response = await post(action, { ...removal, uid, purge: true, archived: false });
+      assert.equal(response.status, 403, action + "/" + uid);
+    }
+  }
   for (const [username, uid] of [
     ["root", 1002],
     ["demo", 0],
@@ -237,6 +257,21 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
     400,
   );
   assert.equal(calls, prior);
+  unavailable = true;
+  for (const [action, body] of [
+    ["removeAccount", removal],
+    ["purgeAccount", { ...removal, purge: true, archived: true }],
+    ["on", { usernames: ["dev"] }],
+    ["reset", { id: "b".repeat(32) }],
+  ]) {
+    const response = await post(action, { ...body, password: "never-store" });
+    assert.equal(response.status, 400);
+    const [entry] = await (await request("operations")).json();
+    assert.equal(entry.action, action);
+    assert.equal(entry.result, "失败或未确认");
+    assert.doesNotMatch(entry.detail, /never-store/);
+  }
+  unavailable = false;
   assert.equal((await post("removeAccount", removal)).status, 200);
   assert.equal((await post("purgeAccount", removal)).status, 400);
   assert.equal(
@@ -324,6 +359,19 @@ test("deny visitors, enforce origin, whitelist and expiry, omit passwords from o
   assert.equal((multiHtml.match(/<details>/g) || []).length, 2);
   const multiRaw = await (await exp("raw", "multi")).text();
   assert.equal((multiRaw.match(/^\[\d\d:\d\d:\d\d\]/gm) || []).length, 101);
+  for (const steps of [1, 2, 4, 50, 100]) {
+    for (const state of ["finished", "pending"]) {
+      const rec = "build-" + steps + "-" + state;
+      for (const format of ["smart", "raw", "html"]) {
+        const response = await exp(format, rec);
+        assert.equal(response.status, 200);
+        const content = await response.text();
+        const omit = state === "finished" && format === "smart";
+        assert.equal((content.match(/exporting step/g) || []).length, omit ? 0 : steps, rec + format);
+        assert.equal((content.match(/normal/g) || []).length, 100 - steps);
+      }
+    }
+  }
   assert.equal(
     (await post("role", { id: "guest", role: "auditor" })).status,
     200,

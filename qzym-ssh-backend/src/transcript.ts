@@ -10,9 +10,13 @@ export function transcript(start: number, lines: Line[], timeZone?: string) {
     hourCycle: "h23",
     timeZone,
   });
+  let lastPos: number, time: string;
   const make = (pos: number) => {
-    const ms = start * 1000 + pos;
-    current = { time: clock.format(ms), text: "" };
+    if (lastPos !== pos) {
+      time = clock.format(start * 1000 + pos);
+      lastPos = pos;
+    }
+    current = { time, text: "" };
     lines.push(current);
     return current;
   };
@@ -55,7 +59,7 @@ export function transcript(start: number, lines: Line[], timeZone?: string) {
         continue;
       }
       if (c === "\b") {
-        if (current) current.text = current.text.slice(0, -1);
+        if (current) current.text = current.text.replace(/.$/su, "");
         continue;
       }
       if (c < " " && c !== "\t") continue;
@@ -73,19 +77,25 @@ export function decodeFrame(
   emit: (output: string, pos: number) => void,
   resize?: (pos: number, cols: number, rows: number) => void,
 ) {
-  const text = Array.from(frame.output);
+  const { output, timing } = frame;
+  const wide = /[\uD800-\uDBFF]/.test(output);
   let pos = frame.pos,
     start = 0;
-  for (const hit of frame.timing.matchAll(/([+>\]=])(\d+)(?:x(\d+))?/g)) {
+  for (const hit of timing.matchAll(/([+>\]=])(\d+)(?:x(\d+))?/g)) {
     const n = Number(hit[2]);
     if (hit[1] === "+") pos += n;
     else if (hit[1] === "=") resize?.(pos, n, Number(hit[3]));
     else {
-      emit(text.slice(start, start + n).join(""), pos);
-      start += n;
+      let end = start;
+      if (wide) {
+        for (let i = 0; i < n && end < output.length; i++)
+          end += output.codePointAt(end)! > 0xffff ? 2 : 1;
+      } else end += n;
+      emit(output.slice(start, end), pos);
+      start = end;
     }
   }
-  if (start < text.length) emit(text.slice(start).join(""), pos);
+  if (start < output.length) emit(output.slice(start), pos);
   return pos;
 }
 

@@ -2,6 +2,40 @@ import { accounts, directory, logtoName } from "../src/accounts.js";
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { canAssign } from "../src/roles.js";
+
+test("ee3dc20: delegated permission sets cannot grant a missing right", () => {
+  const keys = ["members", "assign", "manage", "access", "on", "on-admin", "overview"];
+  const rights = mask => keys.filter((_, i) => mask & (1 << i));
+  for (let actor = 0; actor < 128; actor++) {
+    for (let target = 0; target < 128; target++) {
+      const expected = !!(actor & 2) && (!!(actor & 4) || (target & ~actor) === 0);
+      assert.equal(canAssign(rights(actor), rights(target)), expected, [actor, target].join("/"));
+    }
+  }
+});
+
+test("a failed audit write rolls back role, membership and session changes", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE sessions(body TEXT)");
+  const api = accounts(db, new Set(["owner"]));
+  api.setRole("owner", "other", "viewer", { run() {} });
+  db.prepare("INSERT INTO sessions VALUES(?)").run(JSON.stringify({ user: "other" }));
+  const broken = { run() { throw Error("audit unavailable"); } };
+  const before = api.roles();
+  const viewer = before.find(r => r.id === "viewer");
+  for (const change of [
+    () => api.saveRole("owner", { ...viewer, permissions: ["history"] }, broken),
+    () => api.setRole("owner", "other", "operator", broken),
+    () => api.setRole("owner", "other", "disabled", broken),
+  ]) {
+    assert.throws(change, /audit unavailable/);
+    assert.deepEqual(api.roles(), before);
+    assert.equal(api.current("other").role, "viewer");
+    assert.equal(db.prepare("SELECT count(*) n FROM sessions").get().n, 1);
+  }
+  db.close();
+});
 
 test("delegates can assign only roles within their rights and cannot demote managers", () => {
   const db = new DatabaseSync(":memory:");
@@ -212,6 +246,15 @@ test("Logto directory uses dedicated machine credentials and only returns displa
   await assert.rejects(directory({}).list(1), /机器应用/);
 });
 test("display name prefers Logto nickname and never falls back to a subject ID", () => {
+  for (let mask = 0; mask < 32; mask++) {
+    const fields = ["昵称", "资料", "姓名", "用户名", "首选"];
+    const [nickname, nested, name, username, preferred_username] =
+      fields.map((value, i) => mask & (1 << i) ? " " + value + " " : " ");
+    assert.equal(
+      logtoName({ sub: "private", nickname, profile: { nickname: nested }, name, username, preferred_username }),
+      mask ? fields[Math.log2(mask & -mask)] : "",
+    );
+  }
   assert.equal(
     logtoName({ nickname: "  昵称  ", name: "姓名", username: "user" }),
     "昵称",

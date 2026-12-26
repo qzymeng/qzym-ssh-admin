@@ -32,6 +32,40 @@ function fold(texts) {
   );
   return groups;
 }
+
+test("frame boundaries preserve Unicode, terminal controls and backspace by code point", () => {
+  for (const glyph of ["x", "中", "🚀", "𠀀"]) {
+    const raw = "前\x1b[32m" + glyph + "\b后\x1b]0;title\x07\r\n" + glyph;
+    const points = Array.from(raw);
+    for (let n = 0; n <= points.length; n++) {
+      const lines = [], chunks = [];
+      const write = transcript(0, lines, "UTC");
+      const end = decodeFrame({ output: raw, pos: 0, timing: ">" + n + "+7" }, (text, pos) => {
+        chunks.push([text, pos]);
+        write(text, pos);
+      });
+      assert.equal(end, 7);
+      assert.equal(chunks[0][0], points.slice(0, n).join(""));
+      assert.equal(chunks.map(([s]) => s).join(""), raw);
+      assert.deepEqual(lines.map(l => l.text), ["前后", glyph], glyph + " split " + n);
+    }
+  }
+});
+
+test("629660b / 6e07fbf: interleaved repaints retain originals, last status per target and warnings", () => {
+  for (let count = 1; count <= 8; count++) {
+    for (let gap = 0; gap <= 3; gap++) {
+      const waiting = Array.from({ length: count }, (_, i) => "⠋ Container c" + i + " Waiting 0.1s");
+      const done = waiting.map(s => s.replace("⠋", "✔").replace("Waiting", "Healthy"));
+      const blank = ["", " ", "\u2800"].slice(0, gap);
+      const source = [...waiting, ...done.toReversed()].flatMap(s => [...blank, s]);
+      const groups = fold(["[+] up 0/" + count, ...source, "=> ERROR failed 1.0s", ...waiting]);
+      assert.equal(groups.length, 3);
+      assert.deepEqual(summaryLines(groups[0]).map(l => l.text), done);
+      assert.equal(groups[1].latest.text, "=> ERROR failed 1.0s");
+    }
+  }
+});
 test("keep progress per task and preserve every warning and ordinary line", () => {
   const waiting = " ⠋ Container qzym-ssh-backend Waiting     2.1s";
   const done = " ✔ Container qzym-ssh-backend Healthy     3.1s";

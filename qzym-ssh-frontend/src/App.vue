@@ -30,41 +30,18 @@ import { defineAsyncComponent } from "vue";
 const Trend = defineAsyncComponent(() => import("./Trend.vue"));
 const Player = defineAsyncComponent(() => import("./Player.vue"));
 const menu = [
-  "运行概览",
-  "在线会话",
-  "临时授权",
-  "主机账号",
-  "终端录像",
-  "审计记录",
-  "操作日志",
-  "系统设置",
-  "用户管理",
-  "角色权限",
-];
-const icons = [
-  Monitor,
-  Connection,
-  Key,
-  Postcard,
-  VideoCamera,
-  Files,
-  Clock,
-  Setting,
-  User,
-  UserFilled,
-];
-const pages = [
-  "overview",
-  "sessions",
-  "access",
-  "hostAccounts",
-  "frames",
-  "history",
-  "operations",
-  "settings",
-  "members",
-  "members",
-];
+  ["运行概览", "overview", Monitor],
+  ["在线会话", "sessions", Connection],
+  ["临时授权", "access", Key],
+  ["主机账号", "hostAccounts", Postcard],
+  ["终端录像", "frames", VideoCamera],
+  ["审计记录", "history", Files],
+  ["操作日志", "operations", Clock],
+  ["系统设置", "settings", Setting],
+  ["用户管理", "members", User],
+  ["角色权限", "members", UserFilled],
+] as const;
+const pages = menu.map(([, permission]) => permission);
 function can(key: string): boolean {
   return user.value?.permissions?.includes(key) ?? false;
 }
@@ -242,11 +219,12 @@ function go(n: number) {
   filter.value = "";
   selected.value = [];
 }
+function historyPage(start: number) {
+  offset.value = start;
+  records();
+}
 watch(page, (n) => {
-  if (n === 5 || n === 6) {
-    offset.value = 0;
-    records();
-  }
+  if (n === 5 || n === 6) historyPage(0);
 });
 onMounted(async () => {
   try {
@@ -390,11 +368,11 @@ function bytes(n: number) {
         <span class="mark">›_</span> QZYM <small>SSH</small>
       </div>
       <nav>
-        <template v-for="(item, i) in menu" :key="item">
+        <template v-for="([label, , icon], i) in menu" :key="label">
           <template v-if="visible(i)"
             ><small v-if="heading(i)">{{ heading(i) }}</small>
             <button :class="{ active: page === i }" @click="go(i)">
-              <el-icon><component :is="icons[i]" /></el-icon>{{ item }}
+              <el-icon><component :is="icon" /></el-icon>{{ label }}
             </button></template
           >
         </template>
@@ -436,7 +414,7 @@ function bytes(n: number) {
       <header>
         <el-button class="mobile" :icon="Menu" @click="mobile = true" /><strong
           >qzym.top</strong
-        ><el-icon><ArrowRight /></el-icon>{{ menu[page] }}
+        ><el-icon><ArrowRight /></el-icon>{{ menu[page]?.[0] }}
         <span class="push"></span><small>{{ last }}</small
         ><el-button
           :icon="Refresh"
@@ -469,7 +447,7 @@ function bytes(n: number) {
           @revoked="expired"
         /><template v-else-if="data">
           <div class="line heading">
-            <h1>{{ menu[page] }}</h1>
+            <h1>{{ menu[page]?.[0] }}</h1>
             <el-tag
               v-if="data.health"
               :type="data.health.ssh === 'active' ? 'success' : 'warning'"
@@ -677,8 +655,8 @@ function bytes(n: number) {
               ></el-table
             >
           </section>
-          <section v-if="page === 5">
-            <div class="line">
+          <section v-if="page === 5 || page === 6">
+            <div v-if="page === 5" class="line">
               <el-select
                 clearable
                 v-model="kind"
@@ -695,78 +673,33 @@ function bytes(n: number) {
                 clearable
                 v-model="query"
                 placeholder="用户 / IP / 程序"
-                @keyup.enter="
-                  offset = 0;
-                  records();
-                "
-              /><el-button
-                type="primary"
-                @click="
-                  offset = 0;
-                  records();
-                "
-                >查询</el-button
-              >
+                @keyup.enter="historyPage(0)"
+              />
+              <el-button type="primary" @click="historyPage(0)">查询</el-button>
             </div>
-            <p>
+            <p v-if="page === 5">
               程序和文件事件按系统审计规则采集。success 和 exit
               表示系统调用结果，无法据此判断命令最终结果。
             </p>
-            <el-table :data="history"
-              ><el-table-column label="时间" width="180"
-                ><template #default="{ row }">{{
-                  date(row.ts)
-                }}</template></el-table-column
-              ><el-table-column label="事件" width="100"
-                ><template #default="{ row }">{{
-                  types[row.type]
-                }}</template></el-table-column
-              ><el-table-column
-                label="用户"
-                prop="user"
-                width="120" /><el-table-column
-                prop="detail"
-                label="内容"
-                min-width="260"
-            /></el-table>
-            <el-button
-              :disabled="offset === 0"
-              @click="
-                offset -= 200;
-                records();
-              "
-              >上一页</el-button
-            ><el-button
-              :disabled="history.length < 200"
-              @click="
-                offset += 200;
-                records();
-              "
-              >下一页</el-button
-            >
-          </section>
-          <section v-if="page === 6">
-            <h3>最近 500 次管理操作</h3>
-            <el-table :data="logs"
-              ><el-table-column label="时间" width="180"
-                ><template #default="{ row }">{{
-                  date(row.ts)
-                }}</template></el-table-column
-              ><el-table-column
-                label="管理员"
-                prop="actor"
-                min-width="120" /><el-table-column label="操作" width="120"
-                ><template #default="{ row }">{{
-                  actions[row.action]
-                }}</template></el-table-column
-              ><el-table-column
-                label="详情"
-                prop="detail"
-                min-width="150" /><el-table-column
-                label="状态"
-                prop="result"
-                width="120"
-            /></el-table>
+            <h3 v-else>最近 500 次管理操作</h3>
+            <el-table :key="page" :data="page === 5 ? history : logs">
+              <el-table-column label="时间" width="180" :formatter="(row: any) => date(row.ts)" />
+              <template v-if="page === 5">
+                <el-table-column label="事件" width="100" :formatter="(row: any) => types[row.type]" />
+                <el-table-column label="用户" prop="user" width="120" />
+                <el-table-column label="内容" prop="detail" min-width="260" />
+              </template>
+              <template v-else>
+                <el-table-column label="管理员" prop="actor" min-width="120" />
+                <el-table-column label="操作" width="120" :formatter="(row: any) => actions[row.action]" />
+                <el-table-column label="详情" prop="detail" min-width="150" />
+                <el-table-column label="状态" prop="result" width="120" />
+              </template>
+            </el-table>
+            <template v-if="page === 5">
+              <el-button :disabled="!offset" @click="historyPage(offset - 200)">上一页</el-button>
+              <el-button :disabled="history.length < 200" @click="historyPage(offset + 200)">下一页</el-button>
+            </template>
           </section>
           <div v-if="page === 7 && can('settings')" class="grid">
             <section>

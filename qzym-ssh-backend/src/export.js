@@ -95,7 +95,6 @@ function htmlLine(line, content = line.text) {
 }
 function render(group, format) {
   const { lines, latest, progress } = group;
-  if (format === "raw") return lines.map((line) => text(line)).join("");
   const summaries = summaryLines(group);
   if (format === "smart") {
     if (lines.length === 1) return text(latest);
@@ -163,8 +162,11 @@ async function* generate(call, meta, format, zone, content, check) {
     );
     const parts = [];
     for (const line of ready) {
-      foldLine(groups, line, 0);
-      if (groups.length > FOLD_TAIL) parts.push(render(groups.shift(), format));
+      if (format === "raw") parts.push(text(line));
+      else {
+        foldLine(groups, line, 0);
+        if (groups.length > FOLD_TAIL) parts.push(render(groups.shift(), format));
+      }
     }
     if (content) {
       yield content;
